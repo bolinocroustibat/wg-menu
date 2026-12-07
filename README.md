@@ -12,6 +12,7 @@ every menu entry is independent and never touches the others.
 - macOS notification when a tunnel connects, disconnects, stops answering or recovers.
 - Warning before bringing up a tunnel whose routes conflict with an active one.
 - **Disconnect All** (⌘D) brings everything down with a single Touch ID.
+- Under each active tunnel: IP, interface, endpoint, traffic received/sent and uptime.
 - Single Swift file, no Xcode project.
 
 ## Requirements
@@ -34,18 +35,22 @@ sudo sed -i '' 's/^#auth/auth/' /etc/pam.d/sudo_local
 
 Without it, the app asks for your password in a dialog instead.
 
-### Tunnel health (optional)
+### Tunnel health and details (optional)
 
-To detect tunnels that are up but no longer answering, the app reads the latest handshakes
-with `sudo -n wg show all latest-handshakes` every 5 seconds. That needs a passwordless,
-read-only sudoers rule (it shows no keys). Adapt the `wg` path (`which wg`), then:
+To show tunnel details in the menu and detect tunnels that are up but no longer answering,
+the app runs three read-only commands with `sudo -n` (no prompt): `wg show all
+latest-handshakes` every 5 seconds, and `wg show all endpoints` / `wg show all transfer`
+when the menu opens. That needs a passwordless sudoers rule. It never runs `wg show all dump`,
+which would print private keys. Install the rule with:
 
 ```sh
-echo "$USER ALL=(root) NOPASSWD: $(which wg) show all latest-handshakes" > /tmp/wgmenu.sudoers
+WG=$(which wg)
+echo "$USER ALL=(root) NOPASSWD: $WG show all latest-handshakes, $WG show all endpoints, $WG show all transfer" > /tmp/wgmenu.sudoers
 sudo visudo -cf /tmp/wgmenu.sudoers && sudo install -m 440 -o root -g wheel /tmp/wgmenu.sudoers /etc/sudoers.d/wgmenu
 ```
 
-Without it everything else works; the menu just says the health check is unavailable.
+Without it everything else works. The menu shows only IP, interface and uptime, and says the
+health check is unavailable.
 
 ## Build and run
 
@@ -113,6 +118,9 @@ regenerate it.
   macOS asks for permission on first launch; to get banners that go away by themselves
   rather than alerts that stay until clicked, pick **Banners** in
   System Settings > Notifications > WGMenu.
+- **Details**: IP comes from the `.conf`, endpoint and traffic from `wg show`. Uptime is
+  counted from when the app saw the tunnel come up; for tunnels already up when the app
+  started it shows `up > …`.
 - **Health**: a tunnel is shown in orange (label and shield) and reported as not answering
   when its latest handshake is older than 200 s, or when it has had no handshake 30 s after
   coming up. This relies on `PersistentKeepalive` (which renews the handshake about every

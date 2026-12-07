@@ -237,6 +237,46 @@ func latestHandshakes() -> [String: Date]? {
     return out
 }
 
+// Per-interface details shown in the menu (read only when the menu opens)
+struct Details {
+    var endpoints: [String] = []
+    var rx: Int64 = 0
+    var tx: Int64 = 0
+}
+
+// utun interface -> peer endpoints and total traffic. Uses two read-only
+// `wg show all ...` commands (never `dump`, which prints the private key).
+func readDetails() -> [String: Details]? {
+    let ep = run("/usr/bin/sudo", ["-n", wg, "show", "all", "endpoints"])
+    let tr = run("/usr/bin/sudo", ["-n", wg, "show", "all", "transfer"])
+    guard ep.status == 0, tr.status == 0 else { return nil }
+    var out: [String: Details] = [:]
+    for line in ep.output.split(separator: "\n") {           // iface  pubkey  endpoint
+        let f = line.split(separator: "\t")
+        guard f.count == 3, f[2] != "(none)" else { continue }
+        out[String(f[0]), default: Details()].endpoints.append(String(f[2]))
+    }
+    for line in tr.output.split(separator: "\n") {           // iface  pubkey  rx  tx
+        let f = line.split(separator: "\t")
+        guard f.count == 4, let rx = Int64(f[2]), let tx = Int64(f[3]) else { continue }
+        out[String(f[0]), default: Details()].rx += rx
+        out[String(f[0]), default: Details()].tx += tx
+    }
+    return out
+}
+
+func formatBytes(_ n: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: n, countStyle: .binary)
+}
+
+func formatDuration(_ t: TimeInterval) -> String {
+    let f = DateComponentsFormatter()
+    f.unitsStyle = .abbreviated
+    f.allowedUnits = t < 3600 ? [.minute, .second] : [.day, .hour, .minute]
+    f.maximumUnitCount = 2
+    return f.string(from: max(t, 0)) ?? "?"
+}
+
 // With PersistentKeepalive the handshake is renewed about every 2 minutes;
 // past REJECT_AFTER_TIME (180 s) the session is dead.
 let staleAfter: TimeInterval = 200
@@ -314,6 +354,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var stale = Set<String>()                          // up but not answering
     var healthAvailable = true                         // false when the sudoers rule is missing
     var upSince: [String: Date] = [:]
+    var upBeforeLaunch = Set<String>()                 // real start time unknown
+    var ifaces: [String: String] = [:]                 // active tunnel -> utun interface
     var statusKnown = false                            // no notification for the initial state
     let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
 
@@ -351,7 +393,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let wentDown = allTunnels.filter { active.contains($0) && !names.contains($0) }
         for t in wentUp { upSince[t] = now }
         for t in wentDown { upSince[t] = nil }
-        for t in names where upSince[t] == nil { upSince[t] = now }
+        for t in names where upSince[t] == nil {
+            upSince[t] = now
+            if !statusKnown { upBeforeLaunch.insert(t) }
+        }
+        for t in wentDown { upBeforeLaunch.remove(t) }
+        ifaces = status.ifaces
 
         healthAvailable = status.handshakes != nil
         handshakes = [:]
@@ -472,8 +519,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.addItem(disabledItem("Connected:"))
         let up = allTunnels.filter(active.contains)
         if up.isEmpty { menu.addItem(disabledItem("  none")) }
+        let details = up.isEmpty ? nil : readDetails()
         for t in up {
             menu.addItem(disabledItem(stale.contains(t) ? "  ⚠︎ \(describeStale(t))" : "  ● \(t)"))
+            for line in detailLines(t, details) { menu.addItem(disabledItem("      " + line)) }
         }
         if !up.isEmpty && !healthAvailable {
             menu.addItem(disabledItem("  (health check unavailable: sudoers rule missing)"))
@@ -491,6 +540,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         edit.target = self
         menu.addItem(edit)
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    // Info lines under an active tunnel:
+    //   IP 10.8.0.2 · utun4
+    //   Endpoint 203.0.113.7:51820
+    //   ↓ 12.3 MB  ↑ 1.2 MB · up 1h 5m
+    func detailLines(_ t: String, _ details: [String: Details]?) -> [String] {
+        var lines: [String] = []
+        let ips = confValues(t, "Address").joined(separator: ", ")
+        let iface = ifaces[t] ?? "?"
+        lines.append(ips.isEmpty ? iface : "IP \(ips) · \(iface)")
+        let d = details?[iface]
+        if let d = d, !d.endpoints.isEmpty {
+            lines.append("Endpoint " + d.endpoints.joined(separator: ", "))
+        }
+        var last: [String] = []
+        if let d = d { last.append("↓ \(formatBytes(d.rx))  ↑ \(formatBytes(d.tx))") }
+        if let since = upSince[t] {
+            let dur = formatDuration(Date().timeIntervalSince(since))
+            last.append(upBeforeLaunch.contains(t) ? "up > \(dur)" : "up \(dur)")
+        }
+        if !last.isEmpty { lines.append(last.joined(separator: " · ")) }
+        return lines
     }
 
     // Runs a shell command as root (one Touch ID), then refreshes the status

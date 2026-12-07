@@ -136,7 +136,7 @@ let askpassPath: String = {
     let path = NSTemporaryDirectory() + "wgmenu-askpass.sh"
     let script = """
     #!/bin/sh
-    exec /usr/bin/osascript -e 'text returned of (display dialog "WGMenu : mot de passe administrateur" default answer "" with hidden answer with title "WGMenu" with icon caution)'
+    exec /usr/bin/osascript -e 'text returned of (display dialog "WGMenu: administrator password" default answer "" with hidden answer with title "WGMenu" with icon caution)'
     """
     try? script.write(toFile: path, atomically: true, encoding: .utf8)
     try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
@@ -292,9 +292,9 @@ func conflicts(bringingUp new: [String], alreadyUp: [String]) -> [String] {
             for a in routes[n]! {
                 for b in routes[o]! where a.overlaps(b) {
                     if a.isDefault && b.isDefault {
-                        msgs.append("\(n) et \(o) routent tous les deux tout le trafic (\(a.text), \(b.text))")
+                        msgs.append("\(n) and \(o) both route all traffic (\(a.text), \(b.text))")
                     } else if !a.isDefault && !b.isDefault {
-                        msgs.append("\(n) (\(a.text)) chevauche \(o) (\(b.text))")
+                        msgs.append("\(n) (\(a.text)) overlaps \(o) (\(b.text))")
                     }
                 }
             }
@@ -375,26 +375,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard notify else { return }
 
         var lines: [String] = []
-        if !wentUp.isEmpty { lines.append("Connecté : " + wentUp.joined(separator: ", ")) }
-        if !wentDown.isEmpty { lines.append("Déconnecté : " + wentDown.joined(separator: ", ")) }
-        if !wentStale.isEmpty { lines.append("Ne répond plus : " + wentStale.map(describeStale).joined(separator: ", ")) }
-        if !recovered.isEmpty { lines.append("Répond de nouveau : " + recovered.joined(separator: ", ")) }
+        if !wentUp.isEmpty { lines.append("Connected: " + wentUp.joined(separator: ", ")) }
+        if !wentDown.isEmpty { lines.append("Disconnected: " + wentDown.joined(separator: ", ")) }
+        if !wentStale.isEmpty { lines.append("Not responding: " + wentStale.map(describeStale).joined(separator: ", ")) }
+        if !recovered.isEmpty { lines.append("Responding again: " + recovered.joined(separator: ", ")) }
         guard !lines.isEmpty else { return }
         let up = allTunnels.filter(names.contains)
         let content = UNMutableNotificationContent()
         content.title = "WireGuard"
         content.body = lines.joined(separator: "\n")
-        content.subtitle = up.isEmpty ? "Aucun tunnel actif" : "Actifs : " + up.joined(separator: ", ")
+        content.subtitle = up.isEmpty ? "No active tunnel" : "Active: " + up.joined(separator: ", ")
         content.threadIdentifier = "wgmenu"
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
-    // "work (dernier handshake il y a 5 min)" or "work (aucun handshake)"
+    // "work (last handshake 5 min ago)" or "work (no handshake)"
     func describeStale(_ t: String) -> String {
-        guard let last = handshakes[t], last != .distantPast else { return "\(t) (aucun handshake)" }
+        guard let last = handshakes[t], last != .distantPast else { return "\(t) (no handshake)" }
         let mins = Int(Date().timeIntervalSince(last) / 60)
-        return "\(t) (dernier handshake il y a \(mins) min)"
+        return "\(t) (last handshake \(mins) min ago)"
     }
 
     // Show banners even though the app counts as "frontmost" while its menu is open
@@ -420,8 +420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let up = allTunnels.filter(active.contains)
         button.imagePosition = .imageLeading
         button.imageHugsTitle = true                   // no gap between icon and labels
-        button.toolTip = up.isEmpty ? "WireGuard : aucun tunnel"
-            : "WireGuard : " + up.map { stale.contains($0) ? describeStale($0) : $0 }.joined(separator: ", ")
+        button.toolTip = up.isEmpty ? "WireGuard: no tunnel"
+            : "WireGuard: " + up.map { stale.contains($0) ? describeStale($0) : $0 }.joined(separator: ", ")
 
         if up.isEmpty {
             let img = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "WireGuard")
@@ -458,7 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         setStatus(readStatus(groups))
         menu.removeAllItems()
 
-        if groups.isEmpty { menu.addItem(disabledItem("Aucun tunnel configuré")) }
+        if groups.isEmpty { menu.addItem(disabledItem("No tunnel configured")) }
         for (i, g) in groups.enumerated() {
             let upCount = g.tunnels.filter(active.contains).count
             let mi = NSMenuItem(title: g.title, action: #selector(toggle(_:)), keyEquivalent: "")
@@ -469,28 +469,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         menu.addItem(.separator())
-        menu.addItem(disabledItem("Connecté :"))
+        menu.addItem(disabledItem("Connected:"))
         let up = allTunnels.filter(active.contains)
-        if up.isEmpty { menu.addItem(disabledItem("  aucun")) }
+        if up.isEmpty { menu.addItem(disabledItem("  none")) }
         for t in up {
             menu.addItem(disabledItem(stale.contains(t) ? "  ⚠︎ \(describeStale(t))" : "  ● \(t)"))
         }
         if !up.isEmpty && !healthAvailable {
-            menu.addItem(disabledItem("  (santé des tunnels indisponible : règle sudoers manquante)"))
+            menu.addItem(disabledItem("  (health check unavailable: sudoers rule missing)"))
         }
-        let downAll = NSMenuItem(title: "Tout déconnecter", action: #selector(disconnectAll), keyEquivalent: "d")
+        let downAll = NSMenuItem(title: "Disconnect All", action: #selector(disconnectAll), keyEquivalent: "d")
         downAll.target = self
         downAll.isEnabled = !up.isEmpty
         menu.addItem(downAll)
 
         menu.addItem(.separator())
-        let show = NSMenuItem(title: "Statut (wg show)…", action: #selector(showStatus), keyEquivalent: "")
+        let show = NSMenuItem(title: "Status (wg show)…", action: #selector(showStatus), keyEquivalent: "")
         show.target = self
         menu.addItem(show)
-        let edit = NSMenuItem(title: "Modifier la liste des tunnels…", action: #selector(editConfig), keyEquivalent: ",")
+        let edit = NSMenuItem(title: "Edit Tunnel List…", action: #selector(editConfig), keyEquivalent: ",")
         edit.target = self
         menu.addItem(edit)
-        menu.addItem(NSMenuItem(title: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
     // Runs a shell command as root (one Touch ID), then refreshes the status
@@ -502,7 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             DispatchQueue.main.async {
                 self.setStatus(status)
                 if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
-                    self.alert("Erreur WireGuard", r.output)
+                    self.alert("WireGuard Error", r.output)
                 }
             }
         }
@@ -520,9 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         let missing = g.tunnels.filter { !active.contains($0) }
         let issues = conflicts(bringingUp: missing, alreadyUp: allTunnels.filter(active.contains))
-        if !issues.isEmpty && !confirm("Conflit de routage",
-                                       issues.joined(separator: "\n") + "\n\nLe trafic concerné risque de partir dans le mauvais tunnel.",
-                                       ok: "Connecter quand même") { return }
+        if !issues.isEmpty && !confirm("Routing Conflict",
+                                       issues.joined(separator: "\n") + "\n\nThe affected traffic may go through the wrong tunnel.",
+                                       ok: "Connect Anyway") { return }
         runPrivileged(missing.map { "\(wgQuick) up \(wgQuickTarget($0))" }.joined(separator: " && "))
     }
 
@@ -539,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         queue.async {
             let r = sudo("\(wg) show")
             DispatchQueue.main.async {
-                self.alert("wg show", r.output.isEmpty ? "(aucun tunnel actif)" : r.output)
+                self.alert("wg show", r.output.isEmpty ? "(no active tunnel)" : r.output)
             }
         }
     }
@@ -564,7 +564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         a.messageText = title
         a.informativeText = text
         a.addButton(withTitle: ok)
-        a.addButton(withTitle: "Annuler")
+        a.addButton(withTitle: "Cancel")
         return a.runModal() == .alertFirstButtonReturn
     }
 }

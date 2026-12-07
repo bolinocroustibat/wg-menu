@@ -11,7 +11,7 @@ every menu entry is independent and never touches the others.
 - Status detection needs no root access and no sudoers rule.
 - macOS notification when a tunnel connects, disconnects, stops answering or recovers.
 - Warning before bringing up a tunnel whose routes conflict with an active one.
-- **Tout déconnecter** (⌘D) brings everything down with a single Touch ID.
+- **Disconnect All** (⌘D) brings everything down with a single Touch ID.
 - Single Swift file, no Xcode project.
 
 ## Requirements
@@ -61,7 +61,7 @@ After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
 
 ## Configuring the tunnel list
 
-Edit `~/.config/wgmenu/tunnels.conf`, or use **Modifier la liste des tunnels…** in the menu.
+Edit `~/.config/wgmenu/tunnels.conf`, or use **Edit Tunnel List…** in the menu.
 The file is re-read every time the menu opens, so no rebuild or restart is needed.
 
 One menu entry per line. Several tunnel names on the same line are brought up together
@@ -120,9 +120,9 @@ regenerate it.
 - **Conflicts**: before bringing tunnels up, their `AllowedIPs` are compared with the active
   ones. A catch-all (`0.0.0.0/0`, `::/0`) next to specific ranges is a normal split tunnel and
   is accepted. Two catch-alls, or two overlapping specific ranges, trigger a warning with
-  "Connecter quand même" / "Annuler".
-- **Tout déconnecter** runs every `wg-quick down` in one `sudo` call and keeps going if one fails.
-- **Statut (wg show)…** runs `sudo wg show` and asks for Touch ID.
+  "Connect Anyway" / "Cancel".
+- **Disconnect All** runs every `wg-quick down` in one `sudo` call and keeps going if one fails.
+- **Status (wg show)…** runs `sudo wg show` and asks for Touch ID.
 - Menu states: ✓ all tunnels of the entry up, – partially up, nothing = down.
 
 ## Troubleshooting

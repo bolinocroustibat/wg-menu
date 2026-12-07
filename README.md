@@ -85,18 +85,31 @@ Each entry is a separate toggle, and any number of them can be up at the same ti
 To bring several tunnels up with a single click (and a single Touch ID), put them on the
 same line, e.g. `work work-git`.
 
-### Menu bar labels
+### Menu bar labels and colors
 
-When tunnels are up, the shield turns red and a short label is shown for each one.
+When tunnels are up, the shield is filled and a short label is shown for each one.
 By default the label is the initials of the dash-separated parts of the name
 (`work` → `W`, `work-git` → `WG`, `home` → `H`); if two tunnels would get the
-same initials, their full names are used. To pick a label, write `name:label`:
+same initials, their full names are used.
+
+Each tunnel can also have its own color (red by default). The full syntax is
+`name:label:color`; leave the label empty to keep the default one (`name::color`):
 
 ```
-work:WRK
-work-git:git
-home:HOME
+work:WRK:blue
+work-git::purple
+home:HOME:#2ecc71
 ```
+
+Colors: `red`, `orange`, `yellow`, `green`, `mint`, `teal`, `cyan`, `blue`, `indigo`,
+`purple`, `pink`, `brown`, `gray`, `white`, or a hex value (`#ff8800`).
+
+- Each label is drawn in its tunnel's color, and so is its dot in the menu.
+- With several tunnels up, labels are joined with `+` (e.g. `W+WG+H`).
+- The shield takes the color of the active tunnels when they all share one; with
+  different colors it stays the standard menu bar color.
+- A tunnel that stopped answering turns orange and its label gets a `!`
+  (e.g. `WRK!`), so it remains visible even if its own color is orange.
 
 The full names are in the tooltip and in the menu.
 

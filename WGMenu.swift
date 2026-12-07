@@ -13,11 +13,14 @@ import UserNotifications
 // reverse order. Lines starting with # are comments.
 //
 // The menu bar shows a short label for each tunnel that is up. By default it
-// is the initials of the dash-separated parts (work-git -> WG); write
-// name:label to choose it. Example:
+// is the initials of the dash-separated parts (work-git -> WG). Each tunnel
+// can be written name, name:label, name:label:color or name::color (keeps the
+// default label). Colors are names (red, orange, yellow, green, mint, teal,
+// cyan, blue, indigo, purple, pink, brown, gray) or hex (#ff8800); default red.
+// Example:
 //
-//     work:WRK work-git:git
-//     home
+//     work:WRK:blue work-git::purple
+//     home:HOME:#2ecc71
 //
 // If the file does not exist, it is created with one entry per *.conf file
 // found in the WireGuard config directories (see confDirs).
@@ -73,6 +76,26 @@ func wgQuickTarget(_ tunnel: String) -> String {
 // Menu bar label of each tunnel, filled by loadGroups()
 var labels: [String: String] = [:]
 
+// Menu bar color of each tunnel, filled by loadGroups()
+var colors: [String: NSColor] = [:]
+let defaultColor = NSColor.systemRed
+let staleColor = NSColor.systemOrange
+
+// "blue", "#3366ff" or "3366ff" -> color (nil if not recognized)
+func parseColor(_ s: String) -> NSColor? {
+    let named: [String: NSColor] = [
+        "red": .systemRed, "orange": .systemOrange, "yellow": .systemYellow, "green": .systemGreen,
+        "mint": .systemMint, "teal": .systemTeal, "cyan": .systemCyan, "blue": .systemBlue,
+        "indigo": .systemIndigo, "purple": .systemPurple, "pink": .systemPink,
+        "brown": .systemBrown, "gray": .systemGray, "grey": .systemGray, "white": .white,
+    ]
+    if let c = named[s.lowercased()] { return c }
+    let hex = s.hasPrefix("#") ? String(s.dropFirst()) : s
+    guard hex.count == 6, let v = UInt32(hex, radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
+                   blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+}
+
 // Default label: initials of the dash/underscore/dot-separated parts, uppercased
 func initials(_ name: String) -> String {
     name.split(whereSeparator: { "-_.".contains($0) }).compactMap { $0.first }.map(String.init)
@@ -88,6 +111,7 @@ func loadGroups() -> [Group] {
         # Tunnel names are .conf file names without .conf, looked up in:
         # \(confDirs.joined(separator: ", "))
         # Menu bar label: initials by default (work-git -> WG), or name:label.
+        # Color (default red): name:label:color or name::color, e.g. blue, green, #ff8800.
 
         """
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(),
@@ -99,15 +123,19 @@ func loadGroups() -> [Group] {
     // Only keep safe names: they end up in a root shell command
     let valid = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_+.-"))
     var custom: [String: String] = [:]
+    var customColors: [String: NSColor] = [:]
     var groups: [Group] = text.split(separator: "\n").compactMap { line in
         let l = line.trimmingCharacters(in: .whitespaces)
         if l.isEmpty || l.hasPrefix("#") { return nil }
         var names: [String] = []
         for token in l.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
-            let parts = token.split(separator: ":", maxSplits: 1).map(String.init)
-            guard let name = parts.first, name.unicodeScalars.allSatisfy(valid.contains) else { continue }
+            // name[:label[:color]], empty parts allowed (name::color)
+            let parts = token.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            guard let name = parts.first, !name.isEmpty,
+                  name.unicodeScalars.allSatisfy(valid.contains) else { continue }
             names.append(name)
-            if parts.count == 2 { custom[name] = parts[1] }
+            if parts.count >= 2, !parts[1].isEmpty { custom[name] = parts[1] }
+            if parts.count == 3, let c = parseColor(parts[2]) { customColors[name] = c }
         }
         return names.isEmpty ? nil : Group(tunnels: names)
     }
@@ -126,6 +154,7 @@ func loadGroups() -> [Group] {
         used.insert(label)
     }
     labels = result
+    colors = customColors
     return groups
 }
 
@@ -458,10 +487,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
+    // Each tunnel's color (orange when it stopped answering)
+    func color(of t: String) -> NSColor { stale.contains(t) ? staleColor : (colors[t] ?? defaultColor) }
+
     // Nothing up: standard menu bar shield (white/black, follows the system).
-    // Something up: red filled shield + red labels; orange for tunnels that stopped
-    // answering (the shield turns orange if any does). Colored images are not
-    // templates, otherwise the menu bar would recolor them.
+    // Something up: filled shield + one label per tunnel in the tunnel's color.
+    // The shield takes the tunnels' color when they all share one (orange if any
+    // stopped answering); with mixed colors it stays the standard menu bar color.
+    // Labels are joined with "+". Stale labels also get a "!" so they stand out
+    // whatever their color.
+    // Colored images are not templates, otherwise the menu bar would recolor them.
     func updateIcon() {
         guard let button = item.button else { return }
         let up = allTunnels.filter(active.contains)
@@ -470,24 +505,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         button.toolTip = up.isEmpty ? "WireGuard: no tunnel"
             : "WireGuard: " + up.map { stale.contains($0) ? describeStale($0) : $0 }.joined(separator: ", ")
 
-        if up.isEmpty {
-            let img = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "WireGuard")
+        let symbol = up.isEmpty ? "lock.shield" : "lock.shield.fill"
+        var img = NSImage(systemSymbolName: symbol, accessibilityDescription: "WireGuard")
+        let upColors = up.map(color(of:))
+        let shieldColor: NSColor? = !stale.isEmpty ? staleColor
+            : (upColors.first.map { c in upColors.allSatisfy { $0 == c } ? c : nil } ?? nil)
+        if let c = shieldColor {
+            img = img?.withSymbolConfiguration(.init(paletteColors: [c]))
+            img?.isTemplate = false
+        } else {
             img?.isTemplate = true
-            button.image = img
-            button.title = ""
-            return
         }
-        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize - 1, weight: .semibold)
-        let color = { (t: String) -> NSColor in self.stale.contains(t) ? .systemOrange : .systemRed }
-        let img = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: "WireGuard")?
-            .withSymbolConfiguration(.init(paletteColors: [stale.isEmpty ? .systemRed : .systemOrange]))
-        img?.isTemplate = false
         button.image = img
+
+        if up.isEmpty { button.title = ""; return }
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize - 1, weight: .semibold)
         let title = NSMutableAttributedString()
         for (i, t) in up.enumerated() {
-            if i > 0 { title.append(NSAttributedString(string: " ", attributes: [.font: font])) }
-            title.append(NSAttributedString(string: labels[t] ?? t,
-                                            attributes: [.foregroundColor: color(t), .font: font]))
+            if i > 0 {
+                // "+" between labels: shared color if all tunnels have one, neutral gray otherwise
+                title.append(NSAttributedString(string: "+", attributes: [
+                    .font: font, .foregroundColor: shieldColor ?? NSColor.systemGray]))
+            }
+            let text = (labels[t] ?? t) + (stale.contains(t) ? "!" : "")
+            title.append(NSAttributedString(string: text, attributes: [.foregroundColor: color(of: t), .font: font]))
         }
         button.attributedTitle = title
     }
@@ -521,7 +562,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if up.isEmpty { menu.addItem(disabledItem("  none")) }
         let details = up.isEmpty ? nil : readDetails()
         for t in up {
-            menu.addItem(disabledItem(stale.contains(t) ? "  ⚠︎ \(describeStale(t))" : "  ● \(t)"))
+            // Colored dot (or warning sign) in the tunnel's menu bar color
+            let mi = disabledItem("")
+            let font = NSFont.menuFont(ofSize: 0)      // attributed titles default to a smaller font
+            let line = NSMutableAttributedString(string: "  ", attributes: [.font: font])
+            line.append(NSAttributedString(string: stale.contains(t) ? "⚠︎" : "●",
+                                           attributes: [.foregroundColor: color(of: t), .font: font]))
+            line.append(NSAttributedString(string: " " + (stale.contains(t) ? describeStale(t) : t),
+                                           attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: font]))
+            mi.attributedTitle = line
+            menu.addItem(mi)
             for line in detailLines(t, details) { menu.addItem(disabledItem("      " + line)) }
         }
         if !up.isEmpty && !healthAvailable {

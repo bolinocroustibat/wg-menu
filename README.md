@@ -13,7 +13,7 @@ every menu entry is independent and never touches the others.
 - Warning before bringing up a tunnel whose routes conflict with an active one.
 - **Disconnect All** (⌘D) brings everything down with a single Touch ID.
 - Under each active tunnel: IP, interface, endpoint, traffic received/sent and uptime.
-- Single Swift file, no Xcode project.
+- Plain Swift sources built with `swiftc`, no Xcode project.
 
 ## Requirements
 
@@ -63,6 +63,17 @@ To install it permanently, move `WGMenu.app` to `/Applications` and add it in
 **System Settings > General > Login Items**.
 
 After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
+
+## Source layout
+
+| File | Contents |
+|---|---|
+| `Sources/main.swift` | Entry point |
+| `Sources/Config.swift` | Tunnel list (`tunnels.conf`), `.conf` lookup, labels, colors |
+| `Sources/Shell.swift` | Process and `sudo` helpers |
+| `Sources/Status.swift` | Active tunnels, handshakes, endpoints and traffic |
+| `Sources/Conflicts.swift` | `AllowedIPs` overlap detection |
+| `Sources/AppDelegate.swift` | Menu bar item, menu, notifications, actions |
 
 ## Configuring the tunnel list
 

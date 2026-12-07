@@ -6,7 +6,7 @@ APP=WGMenu.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
-swiftc -O -o "$APP/Contents/MacOS/WGMenu" WGMenu.swift
+swiftc -O -o "$APP/Contents/MacOS/WGMenu" Sources/*.swift
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

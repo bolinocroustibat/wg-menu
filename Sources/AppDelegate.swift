@@ -1,0 +1,320 @@
+import Cocoa
+import UserNotifications
+
+// ---- App ---------------------------------------------------------------------
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+    var item: NSStatusItem!
+    var groups: [Group] = []
+    var active = Set<String>()
+    var handshakes: [String: Date] = [:]               // tunnel -> latest handshake
+    var stale = Set<String>()                          // up but not answering
+    var healthAvailable = true                         // false when the sudoers rule is missing
+    var upSince: [String: Date] = [:]
+    var upBeforeLaunch = Set<String>()                 // real start time unknown
+    var ifaces: [String: String] = [:]                 // active tunnel -> utun interface
+    var statusKnown = false                            // no notification for the initial state
+    let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.setActivationPolicy(.accessory)          // no Dock icon
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert]) { _, _ in }
+        groups = loadGroups()
+        refresh()
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    var allTunnels: [String] {
+        var seen = Set<String>()
+        return groups.flatMap { $0.tunnels }.filter { seen.insert($0).inserted }
+    }
+
+    // Reads interfaces and handshakes (call on the background queue)
+    func readStatus(_ g: [Group]) -> (ifaces: [String: String], handshakes: [String: Date]?) {
+        let ifaces = readActive(g)
+        return (ifaces, ifaces.isEmpty ? [:] : latestHandshakes())
+    }
+
+    // Single entry point for status changes: updates the icon and notifies about
+    // tunnels that came up, went down, stopped answering or recovered.
+    func setStatus(_ status: (ifaces: [String: String], handshakes: [String: Date]?)) {
+        let now = Date()
+        let names = Set(status.ifaces.keys)
+        let wentUp = allTunnels.filter { names.contains($0) && !active.contains($0) }
+        let wentDown = allTunnels.filter { active.contains($0) && !names.contains($0) }
+        for t in wentUp { upSince[t] = now }
+        for t in wentDown { upSince[t] = nil }
+        for t in names where upSince[t] == nil {
+            upSince[t] = now
+            if !statusKnown { upBeforeLaunch.insert(t) }
+        }
+        for t in wentDown { upBeforeLaunch.remove(t) }
+        ifaces = status.ifaces
+
+        healthAvailable = status.handshakes != nil
+        handshakes = [:]
+        var newStale = Set<String>()
+        if let hs = status.handshakes {
+            for (t, iface) in status.ifaces {
+                let last = hs[iface] ?? .distantPast
+                handshakes[t] = last
+                if now.timeIntervalSince(last) > staleAfter,
+                   now.timeIntervalSince(upSince[t] ?? now) > graceAfterUp { newStale.insert(t) }
+            }
+        }
+        let wentStale = allTunnels.filter { newStale.contains($0) && !stale.contains($0) }
+        let recovered = allTunnels.filter { stale.contains($0) && !newStale.contains($0) && names.contains($0) }
+
+        let notify = statusKnown
+        active = names
+        stale = newStale
+        statusKnown = true
+        updateIcon()
+        guard notify else { return }
+
+        var lines: [String] = []
+        if !wentUp.isEmpty { lines.append("Connected: " + wentUp.joined(separator: ", ")) }
+        if !wentDown.isEmpty { lines.append("Disconnected: " + wentDown.joined(separator: ", ")) }
+        if !wentStale.isEmpty { lines.append("Not responding: " + wentStale.map(describeStale).joined(separator: ", ")) }
+        if !recovered.isEmpty { lines.append("Responding again: " + recovered.joined(separator: ", ")) }
+        guard !lines.isEmpty else { return }
+        let up = allTunnels.filter(names.contains)
+        let content = UNMutableNotificationContent()
+        content.title = "WireGuard"
+        content.body = lines.joined(separator: "\n")
+        content.subtitle = up.isEmpty ? "No active tunnel" : "Active: " + up.joined(separator: ", ")
+        content.threadIdentifier = "wgmenu"
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+
+    // "work (last handshake 5 min ago)" or "work (no handshake)"
+    func describeStale(_ t: String) -> String {
+        guard let last = handshakes[t], last != .distantPast else { return "\(t) (no handshake)" }
+        let mins = Int(Date().timeIntervalSince(last) / 60)
+        return "\(t) (last handshake \(mins) min ago)"
+    }
+
+    // Show banners even though the app counts as "frontmost" while its menu is open
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list])
+    }
+
+    func refresh() {
+        let g = groups
+        queue.async {
+            let status = self.readStatus(g)
+            DispatchQueue.main.async { self.setStatus(status) }
+        }
+    }
+
+    // Each tunnel's color (orange when it stopped answering)
+    func color(of t: String) -> NSColor { stale.contains(t) ? staleColor : (colors[t] ?? defaultColor) }
+
+    // Nothing up: standard menu bar shield (white/black, follows the system).
+    // Something up: filled shield + one label per tunnel in the tunnel's color.
+    // The shield takes the tunnels' color when they all share one (orange if any
+    // stopped answering); with mixed colors it stays the standard menu bar color.
+    // Labels are joined with "+". Stale labels also get a "!" so they stand out
+    // whatever their color.
+    // Colored images are not templates, otherwise the menu bar would recolor them.
+    func updateIcon() {
+        guard let button = item.button else { return }
+        let up = allTunnels.filter(active.contains)
+        button.imagePosition = .imageLeading
+        button.imageHugsTitle = true                   // no gap between icon and labels
+        button.toolTip = up.isEmpty ? "WireGuard: no tunnel"
+            : "WireGuard: " + up.map { stale.contains($0) ? describeStale($0) : $0 }.joined(separator: ", ")
+
+        let symbol = up.isEmpty ? "lock.shield" : "lock.shield.fill"
+        var img = NSImage(systemSymbolName: symbol, accessibilityDescription: "WireGuard")
+        let upColors = up.map(color(of:))
+        let shieldColor: NSColor? = !stale.isEmpty ? staleColor
+            : (upColors.first.map { c in upColors.allSatisfy { $0 == c } ? c : nil } ?? nil)
+        if let c = shieldColor {
+            img = img?.withSymbolConfiguration(.init(paletteColors: [c]))
+            img?.isTemplate = false
+        } else {
+            img?.isTemplate = true
+        }
+        button.image = img
+
+        if up.isEmpty { button.title = ""; return }
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize - 1, weight: .semibold)
+        let title = NSMutableAttributedString()
+        for (i, t) in up.enumerated() {
+            if i > 0 {
+                // "+" between labels: shared color if all tunnels have one, neutral gray otherwise
+                title.append(NSAttributedString(string: "+", attributes: [
+                    .font: font, .foregroundColor: shieldColor ?? NSColor.systemGray]))
+            }
+            let text = (labels[t] ?? t) + (stale.contains(t) ? "!" : "")
+            title.append(NSAttributedString(string: text, attributes: [.foregroundColor: color(of: t), .font: font]))
+        }
+        button.attributedTitle = title
+    }
+
+    // ---- Menu ----
+
+    func disabledItem(_ title: String) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        mi.isEnabled = false
+        return mi
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        groups = loadGroups()                          // pick up config edits
+        setStatus(readStatus(groups))
+        menu.removeAllItems()
+
+        if groups.isEmpty { menu.addItem(disabledItem("No tunnel configured")) }
+        for (i, g) in groups.enumerated() {
+            let upCount = g.tunnels.filter(active.contains).count
+            let mi = NSMenuItem(title: g.title, action: #selector(toggle(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.tag = i
+            mi.state = upCount == g.tunnels.count ? .on : (upCount > 0 ? .mixed : .off)
+            menu.addItem(mi)
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(disabledItem("Connected:"))
+        let up = allTunnels.filter(active.contains)
+        if up.isEmpty { menu.addItem(disabledItem("  none")) }
+        let details = up.isEmpty ? nil : readDetails()
+        for t in up {
+            // Colored dot (or warning sign) in the tunnel's menu bar color
+            let mi = disabledItem("")
+            let font = NSFont.menuFont(ofSize: 0)      // attributed titles default to a smaller font
+            let line = NSMutableAttributedString(string: "  ", attributes: [.font: font])
+            line.append(NSAttributedString(string: stale.contains(t) ? "⚠︎" : "●",
+                                           attributes: [.foregroundColor: color(of: t), .font: font]))
+            line.append(NSAttributedString(string: " " + (stale.contains(t) ? describeStale(t) : t),
+                                           attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: font]))
+            mi.attributedTitle = line
+            menu.addItem(mi)
+            for line in detailLines(t, details) { menu.addItem(disabledItem("      " + line)) }
+        }
+        if !up.isEmpty && !healthAvailable {
+            menu.addItem(disabledItem("  (health check unavailable: sudoers rule missing)"))
+        }
+        let downAll = NSMenuItem(title: "Disconnect All", action: #selector(disconnectAll), keyEquivalent: "d")
+        downAll.target = self
+        downAll.isEnabled = !up.isEmpty
+        menu.addItem(downAll)
+
+        menu.addItem(.separator())
+        let show = NSMenuItem(title: "Status (wg show)…", action: #selector(showStatus), keyEquivalent: "")
+        show.target = self
+        menu.addItem(show)
+        let edit = NSMenuItem(title: "Edit Tunnel List…", action: #selector(editConfig), keyEquivalent: ",")
+        edit.target = self
+        menu.addItem(edit)
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    // Info lines under an active tunnel:
+    //   IP 10.8.0.2 · utun4
+    //   Endpoint 203.0.113.7:51820
+    //   ↓ 12.3 MB  ↑ 1.2 MB · up 1h 5m
+    func detailLines(_ t: String, _ details: [String: Details]?) -> [String] {
+        var lines: [String] = []
+        let ips = confValues(t, "Address").joined(separator: ", ")
+        let iface = ifaces[t] ?? "?"
+        lines.append(ips.isEmpty ? iface : "IP \(ips) · \(iface)")
+        let d = details?[iface]
+        if let d = d, !d.endpoints.isEmpty {
+            lines.append("Endpoint " + d.endpoints.joined(separator: ", "))
+        }
+        var last: [String] = []
+        if let d = d { last.append("↓ \(formatBytes(d.rx))  ↑ \(formatBytes(d.tx))") }
+        if let since = upSince[t] {
+            let dur = formatDuration(Date().timeIntervalSince(since))
+            last.append(upBeforeLaunch.contains(t) ? "up > \(dur)" : "up \(dur)")
+        }
+        if !last.isEmpty { lines.append(last.joined(separator: " · ")) }
+        return lines
+    }
+
+    // Runs a shell command as root (one Touch ID), then refreshes the status
+    func runPrivileged(_ command: String) {
+        let g = groups
+        queue.async {
+            let r = sudo(command)
+            let status = self.readStatus(g)
+            DispatchQueue.main.async {
+                self.setStatus(status)
+                if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
+                    self.alert("WireGuard Error", r.output)
+                }
+            }
+        }
+    }
+
+    // Brings a group up (only its missing tunnels) or, if fully up, brings it down.
+    // Other groups are never touched, so several groups can be up at once.
+    @objc func toggle(_ sender: NSMenuItem) {
+        guard sender.tag < groups.count else { return }
+        let g = groups[sender.tag]
+        if g.tunnels.allSatisfy(active.contains) {
+            let cmds = g.tunnels.reversed().map { "\(wgQuick) down \(wgQuickTarget($0))" }
+            runPrivileged(cmds.joined(separator: " && "))
+            return
+        }
+        let missing = g.tunnels.filter { !active.contains($0) }
+        let issues = conflicts(bringingUp: missing, alreadyUp: allTunnels.filter(active.contains))
+        if !issues.isEmpty && !confirm("Routing Conflict",
+                                       issues.joined(separator: "\n") + "\n\nThe affected traffic may go through the wrong tunnel.",
+                                       ok: "Connect Anyway") { return }
+        runPrivileged(missing.map { "\(wgQuick) up \(wgQuickTarget($0))" }.joined(separator: " && "))
+    }
+
+    // Brings every active tunnel down, in reverse order, with a single Touch ID.
+    // Keeps going if one fails.
+    @objc func disconnectAll() {
+        let up = allTunnels.filter(active.contains).reversed()
+        guard !up.isEmpty else { return }
+        let cmds = up.map { "\(wgQuick) down \(wgQuickTarget($0)) || rc=1" }
+        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc")
+    }
+
+    @objc func showStatus() {
+        queue.async {
+            let r = sudo("\(wg) show")
+            DispatchQueue.main.async {
+                self.alert("wg show", r.output.isEmpty ? "(no active tunnel)" : r.output)
+            }
+        }
+    }
+
+    @objc func editConfig() {
+        _ = loadGroups()                               // make sure the file exists
+        _ = run("/usr/bin/open", ["-t", configURL.path])   // default text editor
+    }
+
+    func alert(_ title: String, _ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
+    }
+
+    func confirm(_ title: String, _ text: String, ok: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: ok)
+        a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+}

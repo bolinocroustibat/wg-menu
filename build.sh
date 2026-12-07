@@ -22,5 +22,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
+# Ad-hoc signature of the whole bundle (needed for notifications)
+codesign --force --sign - "$APP"
+
 echo "OK -> $(pwd)/$APP"
 echo "Run: open $APP"

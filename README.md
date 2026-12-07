@@ -9,6 +9,7 @@ every menu entry is independent and never touches the others.
 - One authentication per menu entry, even when it brings up several tunnels.
 - Red icon when connected, with a short label per active tunnel; standard menu bar color when not.
 - Status detection needs no root access and no sudoers rule.
+- macOS notification when a tunnel connects or disconnects.
 - Single Swift file, no Xcode project.
 
 ## Requirements
@@ -92,6 +93,12 @@ regenerate it.
 - **Status**: every 5 seconds, the app reads the `Address` of each tunnel's `.conf` and checks
   whether a `utunN` interface carries it (`ifconfig`). Two tunnels must therefore not share
   the same address.
+- **Notifications**: when the status check sees a tunnel appear or disappear, a notification
+  lists what changed and what is still up. Only interface changes are seen: a tunnel whose
+  peer stops answering keeps its `utun` interface and is still reported as up.
+  macOS asks for permission on first launch; to get banners that go away by themselves
+  rather than alerts that stay until clicked, pick **Banners** in
+  System Settings > Notifications > WGMenu.
 - **Statut (wg show)…** runs `sudo wg show` and asks for Touch ID.
 - Menu states: ✓ all tunnels of the entry up, – partially up, nothing = down.
 

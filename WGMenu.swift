@@ -1,4 +1,5 @@
 import Cocoa
+import UserNotifications
 
 // WGMenu: a tiny menu bar app to bring WireGuard tunnels up and down with
 // wg-quick. Every menu entry is independent, so any number of tunnels can be
@@ -211,10 +212,11 @@ func readActive(_ groups: [Group]) -> Set<String> {
 
 // ---- App ---------------------------------------------------------------------
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     var item: NSStatusItem!
     var groups: [Group] = []
     var active = Set<String>()
+    var statusKnown = false                            // no notification for the initial state
     let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -223,6 +225,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert]) { _, _ in }
         groups = loadGroups()
         refresh()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
@@ -233,14 +238,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return groups.flatMap { $0.tunnels }.filter { seen.insert($0).inserted }
     }
 
+    // Single entry point for status changes: updates the icon and notifies
+    // about tunnels that came up or went down since the last check.
+    func setActive(_ names: Set<String>) {
+        let wentUp = allTunnels.filter { names.contains($0) && !active.contains($0) }
+        let wentDown = allTunnels.filter { active.contains($0) && !names.contains($0) }
+        let notify = statusKnown
+        active = names
+        statusKnown = true
+        updateIcon()
+        guard notify, !(wentUp.isEmpty && wentDown.isEmpty) else { return }
+        var lines: [String] = []
+        if !wentUp.isEmpty { lines.append("Connecté : " + wentUp.joined(separator: ", ")) }
+        if !wentDown.isEmpty { lines.append("Déconnecté : " + wentDown.joined(separator: ", ")) }
+        let up = allTunnels.filter(names.contains)
+        let content = UNMutableNotificationContent()
+        content.title = "WireGuard"
+        content.body = lines.joined(separator: "\n")
+        content.subtitle = up.isEmpty ? "Aucun tunnel actif" : "Actifs : " + up.joined(separator: ", ")
+        content.threadIdentifier = "wgmenu"
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+
+    // Show banners even though the app counts as "frontmost" while its menu is open
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list])
+    }
+
     func refresh() {
         let g = groups
         queue.async {
             let names = readActive(g)
-            DispatchQueue.main.async {
-                self.active = names
-                self.updateIcon()
-            }
+            DispatchQueue.main.async { self.setActive(names) }
         }
     }
 
@@ -276,8 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         groups = loadGroups()                          // pick up config edits
-        active = readActive(groups)
-        updateIcon()
+        setActive(readActive(groups))
         menu.removeAllItems()
 
         if groups.isEmpty {
@@ -332,8 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let r = sudo(cmds.joined(separator: " && "))
             let names = readActive(all)
             DispatchQueue.main.async {
-                self.active = names
-                self.updateIcon()
+                self.setActive(names)
                 if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
                     self.alert("Erreur WireGuard", r.output)
                 }

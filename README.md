@@ -1,0 +1,111 @@
+# WGMenu
+
+A tiny macOS menu bar app to bring WireGuard tunnels up and down with `wg-quick`.
+
+Unlike the official WireGuard app, **several tunnels can be up at the same time**:
+every menu entry is independent and never touches the others.
+
+- Touch ID authentication (through `sudo` + `pam_tid`), with a password dialog as fallback.
+- One authentication per menu entry, even when it brings up several tunnels.
+- Red icon when connected, with a short label per active tunnel; standard menu bar color when not.
+- Status detection needs no root access and no sudoers rule.
+- Single Swift file, no Xcode project.
+
+## Requirements
+
+- macOS 13+ with the Xcode command line tools: `xcode-select --install`
+- `wireguard-tools` (`wg`, `wg-quick`) and `bash` 4+, installed with Homebrew or zerobrew
+- Tunnel configs (`<name>.conf`) in any of these directories, searched in this order
+  (the first match wins when a name exists twice):
+  `/etc/wireguard`, `/usr/local/etc/wireguard`, `/opt/homebrew/etc/wireguard`,
+  `/opt/zerobrew/etc/wireguard`
+
+### Touch ID for sudo
+
+Enable it once (the file survives macOS updates):
+
+```sh
+sudo cp /etc/pam.d/sudo_local.template /etc/pam.d/sudo_local
+sudo sed -i '' 's/^#auth/auth/' /etc/pam.d/sudo_local
+```
+
+Without it, the app asks for your password in a dialog instead.
+
+## Build and run
+
+```sh
+./build.sh
+open WGMenu.app
+```
+
+To install it permanently, move `WGMenu.app` to `/Applications` and add it in
+**System Settings > General > Login Items**.
+
+After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
+
+## Configuring the tunnel list
+
+Edit `~/.config/wgmenu/tunnels.conf`, or use **Modifier la liste des tunnels…** in the menu.
+The file is re-read every time the menu opens, so no rebuild or restart is needed.
+
+One menu entry per line. Several tunnel names on the same line are brought up together
+(in order) and down together (in reverse order). Names are the `.conf` file names without
+the extension, looked up in all the directories listed above. Lines starting with `#` are comments.
+
+On first launch the file is generated with one entry per `.conf` file found:
+
+```
+home
+work
+work-git
+```
+
+Each entry is a separate toggle, and any number of them can be up at the same time.
+To bring several tunnels up with a single click (and a single Touch ID), put them on the
+same line, e.g. `work work-git`.
+
+### Menu bar labels
+
+When tunnels are up, the shield turns red and a short label is shown for each one.
+By default the label is the initials of the dash-separated parts of the name
+(`work` → `W`, `work-git` → `WG`, `home` → `H`); if two tunnels would get the
+same initials, their full names are used. To pick a label, write `name:label`:
+
+```
+work:WRK
+work-git:git
+home:HOME
+```
+
+The full names are in the tooltip and in the menu.
+
+Tunnels found on disk but not listed in the file are added to the menu automatically,
+one entry each, so a new `.conf` shows up without editing anything. Delete the file to
+regenerate it.
+
+## How it works
+
+- **Toggle**: clicking an entry runs a single
+  `sudo -A sh -c 'wg-quick up /path/a.conf && wg-quick up /path/b.conf'`. The full path is
+  passed because `wg-quick` only searches its own prefix (zerobrew's ignores `/opt/homebrew`). If the entry is already fully up, it runs
+  `down` in reverse order. If it is partially up, only the missing tunnels are brought up.
+- **Status**: every 5 seconds, the app reads the `Address` of each tunnel's `.conf` and checks
+  whether a `utunN` interface carries it (`ifconfig`). Two tunnels must therefore not share
+  the same address.
+- **Statut (wg show)…** runs `sudo wg show` and asks for Touch ID.
+- Menu states: ✓ all tunnels of the entry up, – partially up, nothing = down.
+
+## Troubleshooting
+
+- **Nothing happens on click / sudo error**: run the command by hand to see the error,
+  for example `sudo wg-quick up home`.
+- **`bash` or `wg: command not found`**: `wg-quick` needs bash 4+ and `wg` in
+  `/opt/zerobrew/bin`, `/opt/homebrew/bin` or `/usr/local/bin`.
+- **Touch ID is never offered**: check `/etc/pam.d/sudo_local`. With a closed lid and an
+  external display, only the password works.
+- **Tunnel in `/etc/wireguard` missing from the menu or never shown as up**: that directory
+  and its files are usually root-only. The app runs as your user, so it can't list or read
+  them. Either move the config to `/opt/homebrew/etc/wireguard`, or make it readable by your
+  user only: `sudo chmod 755 /etc/wireguard && sudo chown $USER /etc/wireguard/<name>.conf`
+  (keep the file `600`, it contains your private key).
+- **Icon missing**: the menu bar may be full (notch). Hide another icon.

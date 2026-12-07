@@ -24,6 +24,21 @@ every menu entry is independent and never touches the others.
   `/etc/wireguard`, `/usr/local/etc/wireguard`, `/opt/homebrew/etc/wireguard`,
   `/opt/zerobrew/etc/wireguard`
 
+### Recommended config location
+
+`/etc/wireguard` is searched first by every `wg-quick` (Homebrew, zerobrew…), so configs
+there don't depend on a package manager. Keep the directory readable and the files private,
+so the app (which runs as your user) can read them while your private keys stay protected:
+
+```sh
+sudo mkdir -p /etc/wireguard && sudo chmod 755 /etc/wireguard
+sudo mv /opt/homebrew/etc/wireguard/*.conf /etc/wireguard/   # or wherever they are now
+chmod 600 /etc/wireguard/*.conf                                 # owned by you, private
+```
+
+A root-only `/etc/wireguard` (`700`) also works for bringing tunnels up and down, but the
+app then can't list or read the configs (see Troubleshooting).
+
 ### Touch ID for sudo
 
 Enable it once (the file survives macOS updates):

@@ -168,46 +168,140 @@ func sudo(_ shellCommand: String) -> (status: Int32, output: String) {
 
 // ---- Status detection (no root needed) -------------------------------------
 
-// Addresses declared in <tunnel>.conf
-func addresses(of tunnel: String) -> Set<String> {
+// Values of a key (e.g. "Address", "AllowedIPs") in <tunnel>.conf, split on commas
+func confValues(_ tunnel: String, _ key: String) -> [String] {
     guard let path = tunnelPaths()[tunnel],
           let conf = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
-    var out = Set<String>()
+    var out: [String] = []
     for line in conf.split(separator: "\n") {
         let parts = line.split(separator: "=", maxSplits: 1)
         guard parts.count == 2,
-              parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "address" else { continue }
-        for a in parts[1].split(separator: ",") {
-            let ip = a.trimmingCharacters(in: .whitespaces).split(separator: "/").first.map(String.init) ?? ""
-            if !ip.isEmpty { out.insert(ip.lowercased()) }
-        }
+              parts[0].trimmingCharacters(in: .whitespaces).lowercased() == key.lowercased() else { continue }
+        out += parts[1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
     return out
 }
 
-// IP addresses currently assigned to utunN interfaces
-func utunAddresses() -> Set<String> {
+// Interface addresses of a tunnel, without prefix length
+func addresses(of tunnel: String) -> Set<String> {
+    Set(confValues(tunnel, "Address").compactMap { $0.split(separator: "/").first.map { $0.lowercased() } })
+}
+
+// utunN interface -> IP addresses assigned to it
+func utunInterfaces() -> [String: Set<String>] {
     let r = run("/sbin/ifconfig", [])
-    var out = Set<String>()
-    var inUtun = false
+    var out: [String: Set<String>] = [:]
+    var current: String? = nil
     for line in r.output.split(separator: "\n") {
         if !line.hasPrefix("\t") && !line.hasPrefix(" ") {   // interface header line
-            inUtun = line.hasPrefix("utun")
+            let name = String(line.prefix(while: { $0 != ":" }))
+            current = name.hasPrefix("utun") ? name : nil
             continue
         }
-        guard inUtun else { continue }
+        guard let iface = current else { continue }
         let f = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
         if f.count >= 2, f[0] == "inet" || f[0] == "inet6" {
-            out.insert(f[1].split(separator: "%").first.map { String($0).lowercased() } ?? "")
+            let ip = f[1].split(separator: "%").first.map { String($0).lowercased() } ?? ""
+            out[iface, default: []].insert(ip)
         }
     }
     return out
 }
 
-// A tunnel is up when one of its addresses is assigned to a utun interface
-func readActive(_ groups: [Group]) -> Set<String> {
-    let live = utunAddresses()
-    return Set(groups.flatMap { $0.tunnels }.filter { !addresses(of: $0).isDisjoint(with: live) })
+// Active tunnels -> their utun interface. A tunnel is up when one of its
+// addresses is assigned to a utun interface.
+func readActive(_ groups: [Group]) -> [String: String] {
+    let ifaces = utunInterfaces()
+    var out: [String: String] = [:]
+    for t in groups.flatMap({ $0.tunnels }) {
+        let addrs = addresses(of: t)
+        if let (iface, _) = ifaces.first(where: { !$0.value.isDisjoint(with: addrs) }) { out[t] = iface }
+    }
+    return out
+}
+
+// ---- Tunnel health (needs a read-only sudoers rule, see README) -------------
+
+// utun interface -> most recent handshake among its peers (distantPast if none yet).
+// nil when sudo refuses to run without a password (rule not installed).
+func latestHandshakes() -> [String: Date]? {
+    let r = run("/usr/bin/sudo", ["-n", wg, "show", "all", "latest-handshakes"])
+    guard r.status == 0 else { return nil }
+    var out: [String: Date] = [:]
+    for line in r.output.split(separator: "\n") {
+        let f = line.split(separator: "\t")
+        guard f.count == 3, let ts = TimeInterval(f[2]) else { continue }
+        let d = ts > 0 ? Date(timeIntervalSince1970: ts) : .distantPast
+        out[String(f[0])] = max(out[String(f[0])] ?? .distantPast, d)
+    }
+    return out
+}
+
+// With PersistentKeepalive the handshake is renewed about every 2 minutes;
+// past REJECT_AFTER_TIME (180 s) the session is dead.
+let staleAfter: TimeInterval = 200
+let graceAfterUp: TimeInterval = 30                    // time allowed for the first handshake
+
+// ---- AllowedIPs conflicts -------------------------------------------------------
+
+struct CIDR {
+    let bytes: [UInt8]
+    let prefix: Int
+    let text: String
+
+    init?(_ s: String) {
+        let parts = s.split(separator: "/")
+        guard let ip = parts.first.map(String.init) else { return nil }
+        var v4 = in_addr(), v6 = in6_addr()
+        if inet_pton(AF_INET, ip, &v4) == 1 {
+            bytes = withUnsafeBytes(of: &v4) { Array($0) }
+        } else if inet_pton(AF_INET6, ip, &v6) == 1 {
+            bytes = withUnsafeBytes(of: &v6) { Array($0) }
+        } else { return nil }
+        prefix = parts.count > 1 ? Int(parts[1]) ?? bytes.count * 8 : bytes.count * 8
+        text = s
+    }
+
+    // Catch-all route: 0.0.0.0/0, ::/0, or the /1 halves wg-quick uses for them
+    var isDefault: Bool { prefix <= 1 }
+
+    func overlaps(_ o: CIDR) -> Bool {
+        guard bytes.count == o.bytes.count else { return false }
+        let p = min(prefix, o.prefix)
+        for i in 0..<bytes.count where i * 8 < p {
+            let bits = min(8, p - i * 8)
+            let mask = UInt8(truncatingIfNeeded: 0xFF << (8 - bits))
+            if bytes[i] & mask != o.bytes[i] & mask { return false }
+        }
+        return true
+    }
+}
+
+// Routing conflicts between tunnels about to be brought up and the others.
+// A catch-all next to specific routes is a normal split tunnel (the more specific
+// route wins), so it is fine. Two catch-alls, or two overlapping specific ranges,
+// are reported.
+func conflicts(bringingUp new: [String], alreadyUp: [String]) -> [String] {
+    var msgs: [String] = []
+    let routes = Dictionary(uniqueKeysWithValues: (new + alreadyUp).map { t in
+        (t, confValues(t, "AllowedIPs").compactMap(CIDR.init))
+    })
+    var checked = Set<String>()
+    for n in new {
+        for o in new + alreadyUp where o != n && !checked.contains(o) {
+            for a in routes[n]! {
+                for b in routes[o]! where a.overlaps(b) {
+                    if a.isDefault && b.isDefault {
+                        msgs.append("\(n) et \(o) routent tous les deux tout le trafic (\(a.text), \(b.text))")
+                    } else if !a.isDefault && !b.isDefault {
+                        msgs.append("\(n) (\(a.text)) chevauche \(o) (\(b.text))")
+                    }
+                }
+            }
+        }
+        checked.insert(n)
+    }
+    return msgs
 }
 
 // ---- App ---------------------------------------------------------------------
@@ -216,6 +310,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var item: NSStatusItem!
     var groups: [Group] = []
     var active = Set<String>()
+    var handshakes: [String: Date] = [:]               // tunnel -> latest handshake
+    var stale = Set<String>()                          // up but not answering
+    var healthAvailable = true                         // false when the sudoers rule is missing
+    var upSince: [String: Date] = [:]
     var statusKnown = false                            // no notification for the initial state
     let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
 
@@ -238,19 +336,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return groups.flatMap { $0.tunnels }.filter { seen.insert($0).inserted }
     }
 
-    // Single entry point for status changes: updates the icon and notifies
-    // about tunnels that came up or went down since the last check.
-    func setActive(_ names: Set<String>) {
+    // Reads interfaces and handshakes (call on the background queue)
+    func readStatus(_ g: [Group]) -> (ifaces: [String: String], handshakes: [String: Date]?) {
+        let ifaces = readActive(g)
+        return (ifaces, ifaces.isEmpty ? [:] : latestHandshakes())
+    }
+
+    // Single entry point for status changes: updates the icon and notifies about
+    // tunnels that came up, went down, stopped answering or recovered.
+    func setStatus(_ status: (ifaces: [String: String], handshakes: [String: Date]?)) {
+        let now = Date()
+        let names = Set(status.ifaces.keys)
         let wentUp = allTunnels.filter { names.contains($0) && !active.contains($0) }
         let wentDown = allTunnels.filter { active.contains($0) && !names.contains($0) }
+        for t in wentUp { upSince[t] = now }
+        for t in wentDown { upSince[t] = nil }
+        for t in names where upSince[t] == nil { upSince[t] = now }
+
+        healthAvailable = status.handshakes != nil
+        handshakes = [:]
+        var newStale = Set<String>()
+        if let hs = status.handshakes {
+            for (t, iface) in status.ifaces {
+                let last = hs[iface] ?? .distantPast
+                handshakes[t] = last
+                if now.timeIntervalSince(last) > staleAfter,
+                   now.timeIntervalSince(upSince[t] ?? now) > graceAfterUp { newStale.insert(t) }
+            }
+        }
+        let wentStale = allTunnels.filter { newStale.contains($0) && !stale.contains($0) }
+        let recovered = allTunnels.filter { stale.contains($0) && !newStale.contains($0) && names.contains($0) }
+
         let notify = statusKnown
         active = names
+        stale = newStale
         statusKnown = true
         updateIcon()
-        guard notify, !(wentUp.isEmpty && wentDown.isEmpty) else { return }
+        guard notify else { return }
+
         var lines: [String] = []
         if !wentUp.isEmpty { lines.append("Connecté : " + wentUp.joined(separator: ", ")) }
         if !wentDown.isEmpty { lines.append("Déconnecté : " + wentDown.joined(separator: ", ")) }
+        if !wentStale.isEmpty { lines.append("Ne répond plus : " + wentStale.map(describeStale).joined(separator: ", ")) }
+        if !recovered.isEmpty { lines.append("Répond de nouveau : " + recovered.joined(separator: ", ")) }
+        guard !lines.isEmpty else { return }
         let up = allTunnels.filter(names.contains)
         let content = UNMutableNotificationContent()
         content.title = "WireGuard"
@@ -259,6 +388,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         content.threadIdentifier = "wgmenu"
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+
+    // "work (dernier handshake il y a 5 min)" or "work (aucun handshake)"
+    func describeStale(_ t: String) -> String {
+        guard let last = handshakes[t], last != .distantPast else { return "\(t) (aucun handshake)" }
+        let mins = Int(Date().timeIntervalSince(last) / 60)
+        return "\(t) (dernier handshake il y a \(mins) min)"
     }
 
     // Show banners even though the app counts as "frontmost" while its menu is open
@@ -270,20 +406,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func refresh() {
         let g = groups
         queue.async {
-            let names = readActive(g)
-            DispatchQueue.main.async { self.setActive(names) }
+            let status = self.readStatus(g)
+            DispatchQueue.main.async { self.setStatus(status) }
         }
     }
 
     // Nothing up: standard menu bar shield (white/black, follows the system).
-    // Something up: red filled shield + red labels. The red image is not a
-    // template, otherwise the menu bar would recolor it.
+    // Something up: red filled shield + red labels; orange for tunnels that stopped
+    // answering (the shield turns orange if any does). Colored images are not
+    // templates, otherwise the menu bar would recolor them.
     func updateIcon() {
         guard let button = item.button else { return }
         let up = allTunnels.filter(active.contains)
         button.imagePosition = .imageLeading
         button.imageHugsTitle = true                   // no gap between icon and labels
-        button.toolTip = up.isEmpty ? "WireGuard : aucun tunnel" : "WireGuard : " + up.joined(separator: ", ")
+        button.toolTip = up.isEmpty ? "WireGuard : aucun tunnel"
+            : "WireGuard : " + up.map { stale.contains($0) ? describeStale($0) : $0 }.joined(separator: ", ")
 
         if up.isEmpty {
             let img = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "WireGuard")
@@ -292,29 +430,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             button.title = ""
             return
         }
-        let red = NSColor.systemRed
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize - 1, weight: .semibold)
+        let color = { (t: String) -> NSColor in self.stale.contains(t) ? .systemOrange : .systemRed }
         let img = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: "WireGuard")?
-            .withSymbolConfiguration(.init(paletteColors: [red]))
+            .withSymbolConfiguration(.init(paletteColors: [stale.isEmpty ? .systemRed : .systemOrange]))
         img?.isTemplate = false
         button.image = img
-        button.attributedTitle = NSAttributedString(
-            string: up.map { labels[$0] ?? $0 }.joined(separator: " "),
-            attributes: [.foregroundColor: red,
-                         .font: NSFont.systemFont(ofSize: NSFont.systemFontSize - 1, weight: .semibold)])
+        let title = NSMutableAttributedString()
+        for (i, t) in up.enumerated() {
+            if i > 0 { title.append(NSAttributedString(string: " ", attributes: [.font: font])) }
+            title.append(NSAttributedString(string: labels[t] ?? t,
+                                            attributes: [.foregroundColor: color(t), .font: font]))
+        }
+        button.attributedTitle = title
     }
 
     // ---- Menu ----
 
+    func disabledItem(_ title: String) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        mi.isEnabled = false
+        return mi
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         groups = loadGroups()                          // pick up config edits
-        setActive(readActive(groups))
+        setStatus(readStatus(groups))
         menu.removeAllItems()
 
-        if groups.isEmpty {
-            let empty = NSMenuItem(title: "Aucun tunnel configuré", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-        }
+        if groups.isEmpty { menu.addItem(disabledItem("Aucun tunnel configuré")) }
         for (i, g) in groups.enumerated() {
             let upCount = g.tunnels.filter(active.contains).count
             let mi = NSMenuItem(title: g.title, action: #selector(toggle(_:)), keyEquivalent: "")
@@ -325,15 +469,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         menu.addItem(.separator())
-        let header = NSMenuItem(title: "Connecté :", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        menu.addItem(disabledItem("Connecté :"))
         let up = allTunnels.filter(active.contains)
-        for t in up.isEmpty ? ["aucun"] : up.map({ "● \($0)" }) {
-            let mi = NSMenuItem(title: "  \(t)", action: nil, keyEquivalent: "")
-            mi.isEnabled = false
-            menu.addItem(mi)
+        if up.isEmpty { menu.addItem(disabledItem("  aucun")) }
+        for t in up {
+            menu.addItem(disabledItem(stale.contains(t) ? "  ⚠︎ \(describeStale(t))" : "  ● \(t)"))
         }
+        if !up.isEmpty && !healthAvailable {
+            menu.addItem(disabledItem("  (santé des tunnels indisponible : règle sudoers manquante)"))
+        }
+        let downAll = NSMenuItem(title: "Tout déconnecter", action: #selector(disconnectAll), keyEquivalent: "d")
+        downAll.target = self
+        downAll.isEnabled = !up.isEmpty
+        menu.addItem(downAll)
 
         menu.addItem(.separator())
         let show = NSMenuItem(title: "Statut (wg show)…", action: #selector(showStatus), keyEquivalent: "")
@@ -345,29 +493,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.addItem(NSMenuItem(title: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
-    // Brings a group up (only its missing tunnels) or, if fully up, brings it down.
-    // Other groups are never touched, so several groups can be up at once.
-    @objc func toggle(_ sender: NSMenuItem) {
-        guard sender.tag < groups.count else { return }
-        let g = groups[sender.tag]
-        let current = active
-        let fullyUp = g.tunnels.allSatisfy(current.contains)
-        let cmds = fullyUp
-            ? g.tunnels.reversed().filter(current.contains).map { "\(wgQuick) down \(wgQuickTarget($0))" }
-            : g.tunnels.filter { !current.contains($0) }.map { "\(wgQuick) up \(wgQuickTarget($0))" }
-        guard !cmds.isEmpty else { return }
-        let all = groups
+    // Runs a shell command as root (one Touch ID), then refreshes the status
+    func runPrivileged(_ command: String) {
+        let g = groups
         queue.async {
-            // A single sudo call, so a single Touch ID prompt for the whole group
-            let r = sudo(cmds.joined(separator: " && "))
-            let names = readActive(all)
+            let r = sudo(command)
+            let status = self.readStatus(g)
             DispatchQueue.main.async {
-                self.setActive(names)
+                self.setStatus(status)
                 if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
                     self.alert("Erreur WireGuard", r.output)
                 }
             }
         }
+    }
+
+    // Brings a group up (only its missing tunnels) or, if fully up, brings it down.
+    // Other groups are never touched, so several groups can be up at once.
+    @objc func toggle(_ sender: NSMenuItem) {
+        guard sender.tag < groups.count else { return }
+        let g = groups[sender.tag]
+        if g.tunnels.allSatisfy(active.contains) {
+            let cmds = g.tunnels.reversed().map { "\(wgQuick) down \(wgQuickTarget($0))" }
+            runPrivileged(cmds.joined(separator: " && "))
+            return
+        }
+        let missing = g.tunnels.filter { !active.contains($0) }
+        let issues = conflicts(bringingUp: missing, alreadyUp: allTunnels.filter(active.contains))
+        if !issues.isEmpty && !confirm("Conflit de routage",
+                                       issues.joined(separator: "\n") + "\n\nLe trafic concerné risque de partir dans le mauvais tunnel.",
+                                       ok: "Connecter quand même") { return }
+        runPrivileged(missing.map { "\(wgQuick) up \(wgQuickTarget($0))" }.joined(separator: " && "))
+    }
+
+    // Brings every active tunnel down, in reverse order, with a single Touch ID.
+    // Keeps going if one fails.
+    @objc func disconnectAll() {
+        let up = allTunnels.filter(active.contains).reversed()
+        guard !up.isEmpty else { return }
+        let cmds = up.map { "\(wgQuick) down \(wgQuickTarget($0)) || rc=1" }
+        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc")
     }
 
     @objc func showStatus() {
@@ -390,6 +555,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         a.messageText = title
         a.informativeText = text
         a.runModal()
+    }
+
+    func confirm(_ title: String, _ text: String, ok: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: ok)
+        a.addButton(withTitle: "Annuler")
+        return a.runModal() == .alertFirstButtonReturn
     }
 }
 

@@ -9,7 +9,9 @@ every menu entry is independent and never touches the others.
 - One authentication per menu entry, even when it brings up several tunnels.
 - Red icon when connected, with a short label per active tunnel; standard menu bar color when not.
 - Status detection needs no root access and no sudoers rule.
-- macOS notification when a tunnel connects or disconnects.
+- macOS notification when a tunnel connects, disconnects, stops answering or recovers.
+- Warning before bringing up a tunnel whose routes conflict with an active one.
+- **Tout déconnecter** (⌘D) brings everything down with a single Touch ID.
 - Single Swift file, no Xcode project.
 
 ## Requirements
@@ -31,6 +33,19 @@ sudo sed -i '' 's/^#auth/auth/' /etc/pam.d/sudo_local
 ```
 
 Without it, the app asks for your password in a dialog instead.
+
+### Tunnel health (optional)
+
+To detect tunnels that are up but no longer answering, the app reads the latest handshakes
+with `sudo -n wg show all latest-handshakes` every 5 seconds. That needs a passwordless,
+read-only sudoers rule (it shows no keys). Adapt the `wg` path (`which wg`), then:
+
+```sh
+echo "$USER ALL=(root) NOPASSWD: $(which wg) show all latest-handshakes" > /tmp/wgmenu.sudoers
+sudo visudo -cf /tmp/wgmenu.sudoers && sudo install -m 440 -o root -g wheel /tmp/wgmenu.sudoers /etc/sudoers.d/wgmenu
+```
+
+Without it everything else works; the menu just says the health check is unavailable.
 
 ## Build and run
 
@@ -93,12 +108,20 @@ regenerate it.
 - **Status**: every 5 seconds, the app reads the `Address` of each tunnel's `.conf` and checks
   whether a `utunN` interface carries it (`ifconfig`). Two tunnels must therefore not share
   the same address.
-- **Notifications**: when the status check sees a tunnel appear or disappear, a notification
-  lists what changed and what is still up. Only interface changes are seen: a tunnel whose
-  peer stops answering keeps its `utun` interface and is still reported as up.
+- **Notifications**: when the status check sees a tunnel appear, disappear, stop answering
+  or recover, a notification lists what changed and what is still up.
   macOS asks for permission on first launch; to get banners that go away by themselves
   rather than alerts that stay until clicked, pick **Banners** in
   System Settings > Notifications > WGMenu.
+- **Health**: a tunnel is shown in orange (label and shield) and reported as not answering
+  when its latest handshake is older than 200 s, or when it has had no handshake 30 s after
+  coming up. This relies on `PersistentKeepalive` (which renews the handshake about every
+  2 minutes); without it an idle tunnel would look dead.
+- **Conflicts**: before bringing tunnels up, their `AllowedIPs` are compared with the active
+  ones. A catch-all (`0.0.0.0/0`, `::/0`) next to specific ranges is a normal split tunnel and
+  is accepted. Two catch-alls, or two overlapping specific ranges, trigger a warning with
+  "Connecter quand même" / "Annuler".
+- **Tout déconnecter** runs every `wg-quick down` in one `sudo` call and keeps going if one fails.
 - **Statut (wg show)…** runs `sudo wg show` and asks for Touch ID.
 - Menu states: ✓ all tunnels of the entry up, – partially up, nothing = down.
 

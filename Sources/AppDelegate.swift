@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.removeAllItems()
 
         if groups.isEmpty { menu.addItem(disabledItem("No tunnel configured")) }
+        let unreadable = unreadableConfs(allTunnels)
         for (i, g) in groups.enumerated() {
             let upCount = g.tunnels.filter(active.contains).count
             let mi = NSMenuItem(title: g.title, action: #selector(toggle(_:)), keyEquivalent: "")
@@ -182,6 +183,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             mi.tag = i
             mi.state = upCount == g.tunnels.count ? .on : (upCount > 0 ? .mixed : .off)
             menu.addItem(mi)
+            for t in g.tunnels where unreadable[t] != nil {
+                menu.addItem(disabledItem("    ⚠︎ \(t).conf not readable, status unknown (click to fix)"))
+            }
         }
 
         menu.addItem(.separator())
@@ -263,6 +267,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc func toggle(_ sender: NSMenuItem) {
         guard sender.tag < groups.count else { return }
         let g = groups[sender.tag]
+        // Unreadable config: status is unknown, so offer to fix ownership instead
+        // of running wg-quick (it would fail with "already exists" if the tunnel is up)
+        let unreadable = unreadableConfs(g.tunnels).values.sorted()
+        if !unreadable.isEmpty {
+            let files = unreadable.map { "'\($0)'" }.joined(separator: " ")
+            if confirm("Tunnel Config Not Readable",
+                       "WGMenu runs as your user and can't read:\n\(unreadable.joined(separator: "\n"))\n\n"
+                       + "It can't tell whether the tunnel is up. Make the file yours? "
+                       + "It stays private (mode 600).",
+                       ok: "Fix") {
+                runPrivileged("chown '\(NSUserName())' \(files) && chmod go-rwx \(files)")
+            }
+            return
+        }
         if g.tunnels.allSatisfy(active.contains) {
             let cmds = g.tunnels.reversed().map { "\(wgQuick) down \(wgQuickTarget($0))" }
             runPrivileged(cmds.joined(separator: " && "))

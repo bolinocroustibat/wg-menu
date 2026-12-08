@@ -49,6 +49,19 @@ func tunnelPaths() -> [String: String] {
 
 func availableTunnels() -> [String] { tunnelPaths().keys.sorted() }
 
+// Tunnel name -> path of its .conf when the file exists but this user can't read
+// it (typically created with sudo, owned by root, mode 600). The app can't get
+// its addresses, so the tunnel always looks down and "up" fails with
+// "already exists".
+func unreadableConfs(_ tunnels: [String]) -> [String: String] {
+    let paths = tunnelPaths()
+    var out: [String: String] = [:]
+    for t in tunnels {
+        if let p = paths[t], !FileManager.default.isReadableFile(atPath: p) { out[t] = p }
+    }
+    return out
+}
+
 // What wg-quick gets: the full .conf path when known (works whatever the directory
 // and whichever wg-quick is installed), otherwise the bare name (wg-quick searches).
 func wgQuickTarget(_ tunnel: String) -> String {

@@ -44,8 +44,12 @@ func run(_ exe: String, _ args: [String], env extra: [String: String] = [:]) -> 
     return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
 }
 
-// sudo -A: Touch ID through pam_tid, otherwise password through the askpass helper
+// pam_tid skips Touch ID when sudo runs with -A, so authenticate first with a
+// plain `sudo -v` (Touch ID, no terminal needed). Its credentials are cached
+// for the next sudo call from this process. If Touch ID was cancelled or is
+// unavailable, `sudo -A` falls back to the password dialog.
 func sudo(_ shellCommand: String) -> (status: Int32, output: String) {
-    run("/usr/bin/sudo", ["-A", "/bin/sh", "-c", "export PATH=\(searchPath); \(shellCommand)"],
-        env: ["SUDO_ASKPASS": askpassPath])
+    _ = run("/usr/bin/sudo", ["-v"])
+    return run("/usr/bin/sudo", ["-A", "/bin/sh", "-c", "export PATH=\(searchPath); \(shellCommand)"],
+               env: ["SUDO_ASKPASS": askpassPath])
 }

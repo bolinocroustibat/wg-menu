@@ -4,7 +4,7 @@ A tiny macOS menu bar app to bring WireGuard tunnels up and down with `wg-quick`
 
 Unlike the official WireGuard app, **several tunnels can be up at the same time**: every menu entry is independent and never touches the others.
 
-- Touch ID authentication (through `sudo` + `pam_tid`), with a password dialog as fallback.
+- Touch ID authentication (a plain `sudo -v` through `pam_tid`, which skips Touch ID under `sudo -A`), with a password dialog as fallback.
 - One authentication per menu entry, even when it brings up several tunnels.
 - Colored icon when connected, with a short label per active tunnel (custom color per tunnel); standard menu bar color when not.
 - Status detection needs no root access and no sudoers rule.

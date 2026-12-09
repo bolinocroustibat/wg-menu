@@ -50,6 +50,49 @@ func run(_ exe: String, _ args: [String], env extra: [String: String] = [:]) -> 
 // unavailable, `sudo -A` falls back to the password dialog.
 func sudo(_ shellCommand: String) -> (status: Int32, output: String) {
     _ = run("/usr/bin/sudo", ["-v"])
-    return run("/usr/bin/sudo", ["-A", "/bin/sh", "-c", "export PATH=\(searchPath); \(shellCommand)"],
+    return run("/usr/bin/sudo", ["-A", "/bin/sh", "-c", "export PATH=\(searchPath)\n\(wgqFunction)\n\(shellCommand)"],
                env: ["SUDO_ASKPASS": askpassPath])
 }
+
+// ---- wg-quick with a time limit ---------------------------------------------
+//
+// `wg-quick up` can hang for minutes, e.g. while `wg` retries an endpoint name
+// that the DNS server doesn't answer. Since privileged commands run one at a
+// time, that would block every later click. `wgq up|down <conf>` (shell
+// function available to sudo() commands) runs wg-quick and, past the limit,
+// sends TERM to the stuck processes at the bottom of its process tree, so
+// wg-quick fails and its own cleanup removes the half-configured interface.
+// The background `route -n monitor` of a tunnel that is already up is spared.
+// KILL follows 10 s later if wg-quick is still there.
+
+let wgQuickTimeout = 30   // seconds; a normal `up` takes 1-2 s
+
+let wgqFunction = """
+wgq_leaves() {
+  local k c
+  k=$(pgrep -P "$1")
+  if [ -z "$k" ]; then echo "$1"; else for c in $k; do wgq_leaves "$c"; done; fi
+}
+wgq() {
+  '\(wgQuick)' "$@" & wgq_pid=$!
+  (
+    i=0
+    while kill -0 "$wgq_pid" 2>/dev/null; do
+      sleep 1 </dev/null >/dev/null 2>&1; i=$((i + 1))
+      if [ "$i" -eq \(wgQuickTimeout) ]; then
+        n=${2##*/}; echo "wg-quick $1 ${n%.conf}: no result after \(wgQuickTimeout) s, stopped (unreachable DNS or endpoint?)" >&2
+      fi
+      if [ "$i" -ge \(wgQuickTimeout) ]; then
+        for l in $(wgq_leaves "$wgq_pid"); do
+          case "$(ps -o command= -p "$l")" in "route -n monitor"*) ;; *) kill -TERM "$l" 2>/dev/null ;; esac
+        done
+      fi
+      [ "$i" -ge \(wgQuickTimeout + 10) ] && kill -KILL "$wgq_pid" 2>/dev/null
+    done
+  ) &
+  wgq_dog=$!
+  wait "$wgq_pid"; wgq_rc=$?
+  kill "$wgq_dog" 2>/dev/null
+  return $wgq_rc
+}
+"""

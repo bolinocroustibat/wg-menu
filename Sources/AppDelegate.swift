@@ -15,7 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var upBeforeLaunch = Set<String>()                 // real start time unknown
     var ifaces: [String: String] = [:]                 // active tunnel -> utun interface
     var statusKnown = false                            // no notification for the initial state
-    let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
+    let queue = DispatchQueue(label: "wgmenu.queue")   // serializes privileged commands
+    let statusQueue = DispatchQueue(label: "wgmenu.status")   // status reads, never blocked by them
+    var operations: [String] = []                      // privileged commands: first running, others waiting
 
     // After a wake or a network change, sessions need a fresh handshake: during this
     // window tunnels can recover but are not newly reported as unresponsive.
@@ -113,8 +115,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         if !toDown.isEmpty {
             notify("\(place): disconnecting " + toDown.joined(separator: ", "))
-            let cmds = toDown.reversed().map { "\(wgQuick) down \(wgQuickTarget($0)) || rc=1" }
-            runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc")
+            let cmds = toDown.reversed().map { "wgq down \(wgQuickTarget($0)) || rc=1" }
+            runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc",
+                          label: "Disconnecting " + toDown.joined(separator: ", "))
         }
         if !toUp.isEmpty {
             notify("\(place): connect " + toUp.joined(separator: ", ") + "?",
@@ -242,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func refresh() {
         let g = groups
-        queue.async {
+        statusQueue.async {
             let status = self.readStatus(g)
             DispatchQueue.main.async { self.setStatus(status) }
         }
@@ -279,9 +282,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         button.image = img
 
-        if up.isEmpty { button.title = ""; return }
+        if !operations.isEmpty { button.toolTip! += "\n" + operations[0] + "…" }
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize - 1, weight: .semibold)
         let title = NSMutableAttributedString()
+        defer {
+            // "…" while a command runs or waits
+            if !operations.isEmpty {
+                title.append(NSAttributedString(string: "…", attributes: [.font: font, .foregroundColor: NSColor.systemGray]))
+            }
+            button.attributedTitle = title
+        }
         for (i, t) in up.enumerated() {
             if i > 0 {
                 // "+" between labels: shared color if all tunnels have one, neutral gray otherwise
@@ -291,7 +301,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let text = (labels[t] ?? t) + (stale.contains(t) ? "!" : "")
             title.append(NSAttributedString(string: text, attributes: [.foregroundColor: color(of: t), .font: font]))
         }
-        button.attributedTitle = title
     }
 
     // ---- Menu ----
@@ -314,6 +323,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(mi)
         }
         if !configProblems.isEmpty { menu.addItem(.separator()) }
+        for (i, op) in operations.enumerated() {
+            menu.addItem(disabledItem(i == 0 ? "⏳ \(op)…" : "      then: \(op)"))
+        }
+        if !operations.isEmpty { menu.addItem(.separator()) }
         if groups.isEmpty { menu.addItem(disabledItem("No tunnel configured")) }
         let unreadable = unreadableConfs(allTunnels)
         for (i, g) in groups.enumerated() {
@@ -404,18 +417,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return lines
     }
 
-    // Runs a shell command as root (one Touch ID), then refreshes the status
-    // `onSuccess` runs on the main thread before the new status is applied
-    func runPrivileged(_ command: String, onSuccess: (() -> Void)? = nil) {
-        let g = groups
+    // Runs a shell command as root (one Touch ID) on the serial queue. `label`
+    // ("Connecting work") is shown in the menu while it runs or waits for the
+    // previous one. `done` gets the result on the main thread.
+    func privileged(_ command: String, label: String, done: @escaping ((status: Int32, output: String)) -> Void) {
+        operations.append(label)
+        updateIcon()
         queue.async {
             let r = sudo(command)
-            let status = self.readStatus(g)
             DispatchQueue.main.async {
-                if r.status == 0 { onSuccess?() }
-                self.setStatus(status)
-                if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
-                    self.alert("WireGuard Error", r.output)
+                if let i = self.operations.firstIndex(of: label) { self.operations.remove(at: i) }
+                done(r)
+                self.updateIcon()
+            }
+        }
+    }
+
+    // Runs a shell command as root, then refreshes the status
+    // `onSuccess` runs on the main thread before the new status is applied
+    func runPrivileged(_ command: String, label: String, onSuccess: (() -> Void)? = nil) {
+        let g = groups
+        privileged(command, label: label) { r in
+            if r.status == 0 { onSuccess?() }
+            self.statusQueue.async {
+                let status = self.readStatus(g)
+                DispatchQueue.main.async {
+                    self.setStatus(status)
+                    if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
+                        self.alert("WireGuard Error", r.output)
+                    }
                 }
             }
         }
@@ -436,13 +466,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                        + "It can't tell whether the tunnel is up. Make the file yours? "
                        + "It stays private (mode 600).",
                        ok: "Fix") {
-                runPrivileged("chown '\(NSUserName())' \(files) && chmod go-rwx \(files)")
+                runPrivileged("chown '\(NSUserName())' \(files) && chmod go-rwx \(files)",
+                              label: "Fixing permissions of " + g.title)
             }
             return
         }
         if g.tunnels.allSatisfy(active.contains) {
-            let cmds = g.tunnels.reversed().map { "\(wgQuick) down \(wgQuickTarget($0))" }
-            runPrivileged(cmds.joined(separator: " && "))
+            let cmds = g.tunnels.reversed().map { "wgq down \(wgQuickTarget($0))" }
+            runPrivileged(cmds.joined(separator: " && "), label: "Disconnecting " + g.title)
             return
         }
         bringUp(g.tunnels.filter { !active.contains($0) })
@@ -455,7 +486,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if !issues.isEmpty && !confirm("Routing Conflict",
                                        issues.joined(separator: "\n") + "\n\nThe affected traffic may go through the wrong tunnel.",
                                        ok: "Connect Anyway") { return }
-        runPrivileged(missing.map { "\(wgQuick) up \(wgQuickTarget($0))" }.joined(separator: " && "))
+        runPrivileged(missing.map { "wgq up \(wgQuickTarget($0))" }.joined(separator: " && "),
+                      label: "Connecting " + missing.joined(separator: ", "))
     }
 
     // Brings every active tunnel down, in reverse order, with a single Touch ID.
@@ -463,8 +495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc func disconnectAll() {
         let up = allTunnels.filter(active.contains).reversed()
         guard !up.isEmpty else { return }
-        let cmds = up.map { "\(wgQuick) down \(wgQuickTarget($0)) || rc=1" }
-        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc")
+        let cmds = up.map { "wgq down \(wgQuickTarget($0)) || rc=1" }
+        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc", label: "Disconnecting all")
     }
 
     // Brings unresponsive tunnels down and up again, with a single Touch ID.
@@ -472,8 +504,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc func reconnectStale() {
         let ts = allTunnels.filter { active.contains($0) && stale.contains($0) }
         guard !ts.isEmpty else { return }
-        let cmds = ts.map { "{ \(wgQuick) down \(wgQuickTarget($0)); \(wgQuick) up \(wgQuickTarget($0)); } || rc=1" }
-        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc") {
+        let cmds = ts.map { "{ wgq down \(wgQuickTarget($0)); wgq up \(wgQuickTarget($0)); } || rc=1" }
+        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc",
+                      label: "Reconnecting " + ts.joined(separator: ", ")) {
             let now = Date()
             for t in ts {
                 self.upSince[t] = now
@@ -484,11 +517,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc func showStatus() {
-        queue.async {
-            let r = sudo("\(wg) show")
-            DispatchQueue.main.async {
-                self.alert("wg show", r.output.isEmpty ? "(no active tunnel)" : r.output)
-            }
+        privileged("'\(wg)' show", label: "Reading status") { r in
+            self.alert("wg show", r.output.isEmpty ? "(no active tunnel)" : r.output)
         }
     }
 

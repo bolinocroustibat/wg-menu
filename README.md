@@ -148,6 +148,8 @@ Reading the Wi-Fi name needs the **Location** permission (macOS asks when a rule
 - **Sleep and network changes**: on wake, or when the physical network changes (Wi-Fi switch, Ethernet plugged; tunnel interfaces are ignored), the status is checked immediately instead of at the next tick. For the next 45 s, tunnels can recover but aren't reported as unresponsive, since their old handshake is expected to be stale. **Reconnect Unresponsive** (⌘R, shown only when needed) runs `wg-quick down` then `up` for each orange tunnel with a single Touch ID.
 - **Conflicts**: before bringing tunnels up, their `AllowedIPs` are compared with the active ones. A catch-all (`0.0.0.0/0`, `::/0`) next to specific ranges is a normal split tunnel and is accepted. Two catch-alls, or two overlapping specific ranges, trigger a warning with "Connect Anyway" / "Cancel".
 - **Disconnect All** runs every `wg-quick down` in one `sudo` call and keeps going if one fails.
+- **Time limit**: privileged commands run one at a time, so a stuck `wg-quick` would block every later click. Each `wg-quick` call is stopped after 30 s (typically an endpoint name the DNS server doesn't answer): its stuck child gets `TERM`, `wg-quick` fails and removes the half-configured interface, and the error is shown.
+- **Progress**: while a command runs, the menu bar label ends with `…` and the menu shows `⏳ Connecting work…`, followed by the commands waiting their turn. Status checks are not blocked by a running command.
 - **Status (wg show)…** runs `sudo wg show` and asks for Touch ID.
 - Menu states: ✓ all tunnels of the entry up, – partially up, nothing = down.
 
@@ -157,6 +159,7 @@ Reading the Wi-Fi name needs the **Location** permission (macOS asks when a rule
 - **`bash` or `wg: command not found`**: `wg-quick` needs bash 4+ and `wg` in `/opt/zerobrew/bin`, `/opt/homebrew/bin` or `/usr/local/bin`.
 - **Touch ID is never offered**: check `/etc/pam.d/sudo_local`. With a closed lid and an external display, only the password works.
 - **Tunnel in `/etc/wireguard` missing from the menu or never shown as up**: that directory and its files are usually root-only. The app runs as your user, so it can't list or read them. Make the directory readable and the files yours: `sudo chmod 755 /etc/wireguard && sudo chown $USER /etc/wireguard/*.conf` (keep the files `600`, they contain your private keys). See *Recommended config location*. A tunnel whose config file exists but can't be read shows a warning under its menu entry; clicking the entry offers to fix the ownership (one Touch ID).
+- **No DNS after a tunnel went down** (every name fails to resolve): a tunnel with a `DNS =` line sets that server on every network service, and `wg-quick`'s background monitor puts the previous one back when the tunnel goes down. If the monitor was killed (or the Mac restarted with the tunnel up), the tunnel's DNS stays. Check with `networksetup -getdnsservers Wi-Fi` and reset with `networksetup -setdnsservers Wi-Fi Empty` (same for other services).
 - **Icon missing**: the menu bar may be full (notch). Hide another icon.
 
 ## TODO

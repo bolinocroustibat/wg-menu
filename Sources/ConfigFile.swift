@@ -7,7 +7,7 @@ import Cocoa
 //
 //     {
 //       tunnels: [
-//         { name: "work", label: "WRK", color: "blue", checks: ["https://intranet.example/"] },
+//         { name: "work", label: "WRK", color: "blue" },
 //         { name: "home" },
 //       ],
 //       groups: [["work", "work-git"]],
@@ -31,7 +31,6 @@ struct TunnelEntry: Decodable {
     var name: String
     var label: String?
     var color: String?
-    var checks: [String]?
 }
 
 struct ConfigFile: Decodable {
@@ -41,7 +40,7 @@ struct ConfigFile: Decodable {
 
 let knownKeys: [String: Set<String>] = [
     "top level": ["tunnels", "groups"],
-    "tunnel": ["name", "label", "color", "checks"],
+    "tunnel": ["name", "label", "color"],
 ]
 
 // Problems found in the config file, shown at the top of the menu
@@ -55,7 +54,7 @@ func isValidTunnelName(_ s: String) -> Bool {
     return !s.isEmpty && s.unicodeScalars.allSatisfy(valid.contains)
 }
 
-// Reads the menu entries (and labels, colors, checks) from the config file
+// Reads the menu entries (and labels, colors) from the config file
 func loadGroups() -> [Group] {
     createConfigIfMissing()
     guard let data = try? Data(contentsOf: configURL) else {
@@ -73,7 +72,6 @@ func loadGroups() -> [Group] {
 
     var custom: [String: String] = [:]
     var customColors: [String: NSColor] = [:]
-    var customChecks: [String: [String]] = [:]
     var listed: [String] = []
     for t in file.tunnels ?? [] {
         guard isValidTunnelName(t.name) else { problems.append("invalid tunnel name \"\(t.name)\""); continue }
@@ -83,10 +81,6 @@ func loadGroups() -> [Group] {
         if let c = t.color {
             if let parsed = parseColor(c) { customColors[t.name] = parsed }
             else { problems.append("\(t.name): unknown color \"\(c)\"") }
-        }
-        for target in t.checks ?? [] {
-            if isValidCheckTarget(target) { customChecks[t.name, default: []].append(target) }
-            else { problems.append("\(t.name): invalid check \"\(target)\"") }
         }
     }
 
@@ -132,7 +126,6 @@ func loadGroups() -> [Group] {
     }
     labels = result
     colors = customColors
-    checks = customChecks
     configProblems = problems
     lastGoodGroups = groups
     return groups
@@ -198,17 +191,15 @@ func createConfigIfMissing() {
 }
 
 // Old format: one menu entry per line, name[:label[:color]] tokens, several
-// names on a line form a group, `check <tunnel> <target>` lines, # comments
+// names on a line form a group, # comments
 func parseLegacy(_ text: String) -> (tunnels: [TunnelEntry], groups: [[String]]) {
     var tunnels: [TunnelEntry] = []
     var groups: [[String]] = []
     var index: [String: Int] = [:]
-    var pendingChecks: [(String, String)] = []
     for line in text.split(separator: "\n") {
         let l = line.trimmingCharacters(in: .whitespaces)
         if l.isEmpty || l.hasPrefix("#") { continue }
         let tokens = l.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        if tokens.count == 3, tokens[0] == "check" { pendingChecks.append((tokens[1], tokens[2])); continue }
         var names: [String] = []
         for token in tokens {
             let parts = token.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
@@ -221,10 +212,6 @@ func parseLegacy(_ text: String) -> (tunnels: [TunnelEntry], groups: [[String]])
             names.append(t.name)
         }
         if names.count > 1 { groups.append(names) }
-    }
-    for (name, target) in pendingChecks {
-        if index[name] == nil { index[name] = tunnels.count; tunnels.append(TunnelEntry(name: name)) }
-        tunnels[index[name]!].checks = (tunnels[index[name]!].checks ?? []) + [target]
     }
     return (tunnels, groups)
 }
@@ -243,8 +230,6 @@ func json5(_ tunnels: [TunnelEntry], _ groups: [[String]]) -> String {
     //   label:  menu bar label (default: initials, work-git -> WG)
     //   color:  red, orange, yellow, green, mint, teal, cyan, blue, indigo, purple,
     //           pink, brown, gray, white or "#ff8800" (default red)
-    //   checks: reachability checks while up, e.g. ["10.0.0.1", "git.internal:22",
-    //           "https://intranet.example/"]
     // groups: tunnels brought up together with one click, e.g. [["work", "work-git"]].
     //         A grouped tunnel appears only as its group.
     // .conf files not listed here are added at the end of the menu.
@@ -256,7 +241,6 @@ func json5(_ tunnels: [TunnelEntry], _ groups: [[String]]) -> String {
         var fields = ["name: \(quoted(t.name))"]
         if let l = t.label { fields.append("label: \(quoted(l))") }
         if let c = t.color { fields.append("color: \(quoted(c))") }
-        if let cs = t.checks { fields.append("checks: [" + cs.map(quoted).joined(separator: ", ") + "]") }
         out += "    { " + fields.joined(separator: ", ") + " },\n"
     }
     out += "  ],\n"

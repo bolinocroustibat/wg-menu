@@ -8,7 +8,6 @@
 //   Shell.swift      process and sudo helpers
 //   Status.swift     active tunnels, handshakes, endpoints and traffic
 //   Conflicts.swift  AllowedIPs overlap detection
-//   Probes.swift     reachability checks (ping, TCP, HTTP)
 //   AppDelegate.swift  menu bar item, menu, notifications, actions
 
 import Cocoa

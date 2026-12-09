@@ -54,8 +54,6 @@ var labels: [String: String] = [:]
 
 // Menu bar color of each tunnel, filled by loadGroups()
 var colors: [String: NSColor] = [:]
-// Reachability check targets of each tunnel, filled by loadGroups()
-var checks: [String: [String]] = [:]
 
 let defaultColor = NSColor.systemRed
 let staleColor = NSColor.systemOrange

@@ -27,9 +27,7 @@ let askpassPath: String = {
     return path
 }()
 
-// With a timeout, the process is terminated if it is still running after that many seconds
-func run(_ exe: String, _ args: [String], env extra: [String: String] = [:],
-         timeout: TimeInterval? = nil) -> (status: Int32, output: String) {
+func run(_ exe: String, _ args: [String], env extra: [String: String] = [:]) -> (status: Int32, output: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
@@ -41,9 +39,6 @@ func run(_ exe: String, _ args: [String], env extra: [String: String] = [:],
     p.standardOutput = pipe
     p.standardError = pipe
     do { try p.run() } catch { return (-1, "\(error)") }
-    if let t = timeout {
-        DispatchQueue.global().asyncAfter(deadline: .now() + t) { if p.isRunning { p.terminate() } }
-    }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")

@@ -18,6 +18,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>WGMenu</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocationUsageDescription</key><string>WGMenu reads the Wi-Fi name to connect tunnels automatically.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>WGMenu reads the Wi-Fi name to connect tunnels automatically.</string>
 </dict>
 </plist>
 EOF

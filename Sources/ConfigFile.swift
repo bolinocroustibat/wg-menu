@@ -9,13 +9,14 @@ import Cocoa
 //     {
 //       "tunnels": [
 //         { "name": "work", "label": "WRK", "color": "blue" },
-//         { "name": "home" }
+//         { "name": "home", "auto": { "except": ["MyBox", "ethernet"] } }
 //       ],
 //       "groups": [["work", "work-git"]]
 //     }
 //
 // tunnels: one menu entry per tunnel, in this order. Only `name` (the .conf
-// file name without .conf) is required.
+// file name without .conf) is required. `auto` connects or disconnects the
+// tunnel when the network changes (see Network.swift and AppDelegate).
 // groups: tunnels brought up together (in order) and down together (reverse
 // order) with one click. A grouped tunnel appears only as its group, at the
 // position of its first member in `tunnels`.
@@ -32,6 +33,7 @@ struct TunnelEntry: Decodable {
     var name: String
     var label: String?
     var color: String?
+    var auto: AutoRule?
 }
 
 struct ConfigFile: Decodable {
@@ -41,7 +43,8 @@ struct ConfigFile: Decodable {
 
 let knownKeys: [String: Set<String>] = [
     "top level": ["tunnels", "groups"],
-    "tunnel": ["name", "label", "color"],
+    "tunnel": ["name", "label", "color", "auto"],
+    "auto": ["only", "except"],
 ]
 
 // Problems found in the config file, shown at the top of the menu
@@ -73,6 +76,7 @@ func loadGroups() -> [Group] {
 
     var custom: [String: String] = [:]
     var customColors: [String: NSColor] = [:]
+    var customAuto: [String: AutoRule] = [:]
     var listed: [String] = []
     for t in file.tunnels ?? [] {
         guard isValidTunnelName(t.name) else { problems.append("invalid tunnel name \"\(t.name)\""); continue }
@@ -82,6 +86,11 @@ func loadGroups() -> [Group] {
         if let c = t.color {
             if let parsed = parseColor(c) { customColors[t.name] = parsed }
             else { problems.append("\(t.name): unknown color \"\(c)\"") }
+        }
+        if let a = t.auto {
+            if a.only != nil && a.except != nil { problems.append("\(t.name): auto has both only and except") }
+            else if a.only == nil && a.except == nil { problems.append("\(t.name): auto needs only or except") }
+            else { customAuto[t.name] = a }
         }
     }
 
@@ -127,6 +136,7 @@ func loadGroups() -> [Group] {
     }
     labels = result
     colors = customColors
+    autoRules = customAuto
     configProblems = problems
     lastGoodGroups = groups
     return groups
@@ -166,7 +176,9 @@ func unknownKeys(_ data: Data) -> [String] {
     }
     check(root, "top level", "")
     for t in root["tunnels"] as? [[String: Any]] ?? [] {
-        check(t, "tunnel", (t["name"] as? String).map { "tunnel \(quoted($0))" } ?? "a tunnel")
+        let owner = (t["name"] as? String).map { "tunnel \(quoted($0))" } ?? "a tunnel"
+        check(t, "tunnel", owner)
+        if let a = t["auto"] as? [String: Any] { check(a, "auto", owner + " auto") }
     }
     return out
 }
@@ -236,6 +248,9 @@ func jsonc(_ tunnels: [TunnelEntry], _ groups: [[String]]) -> String {
     //   label:  menu bar label (default: initials, work-git -> WG)
     //   color:  red, orange, yellow, green, mint, teal, cyan, blue, indigo, purple,
     //           pink, brown, gray, white or "#ff8800" (default red)
+    //   auto:   connect or disconnect when the network changes:
+    //           { "only": ["Office Wi-Fi", "ethernet"] }  up on these networks, down elsewhere
+    //           { "except": ["MyBox"] }                   down on these networks, up elsewhere
     // groups: tunnels brought up together with one click, e.g. [["work", "work-git"]].
     //         A grouped tunnel appears only as its group.
     // .conf files not listed here are added at the end of the menu.

@@ -23,6 +23,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var networkSignature: String? = nil
     let pathMonitor = NWPathMonitor()
 
+    // Auto-connect: rules are applied once per network change, so a tunnel toggled
+    // by hand stays that way until the next change
+    let location = LocationPermission()
+    var network: CurrentNetwork? = nil                 // last stable network
+    var pendingNetwork: CurrentNetwork? = nil          // seen once, waiting for confirmation
+    var lastRuleNetwork: String? = nil                 // network rules were last applied for
+    let autoConnectID = "wgmenu-autoconnect"
+
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)          // no Dock icon
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -32,9 +40,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert]) { _, _ in }
+        center.setNotificationCategories([UNNotificationCategory(
+            identifier: autoConnectID,
+            actions: [UNNotificationAction(identifier: "connect", title: "Connect", options: [])],
+            intentIdentifiers: [])])
         groups = loadGroups()
+        if !autoRules.isEmpty { location.requestIfNeeded() }
+        location.onChange = { [weak self] in self?.checkNetwork() }
         refresh()
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+        checkNetwork()
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refresh()
+            self?.checkNetwork()
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.networkMayHaveChanged()
@@ -59,6 +77,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func networkMayHaveChanged() {
         quietUntil = Date().addingTimeInterval(graceAfterWake)
         refresh()
+        checkNetwork()
+    }
+
+    // ---- Auto-connect ----
+
+    // A network must be seen twice, 3 s apart, to count (switching networks goes
+    // through short intermediate states). Offline and unknown Wi-Fi names never
+    // trigger rules, so a short drop and back to the same network changes nothing.
+    func checkNetwork() {
+        let n = currentNetwork()
+        if n != pendingNetwork {
+            pendingNetwork = n
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkNetwork() }
+            return
+        }
+        let previous = network
+        network = n
+        if let p = previous, p != n, n.ruleName != nil { networkMayHaveChanged() }
+        guard let name = n.ruleName, name != lastRuleNetwork else { return }
+        lastRuleNetwork = name
+        applyAutoRules(on: name)
+    }
+
+    // Tunnels to disconnect go down right away (one Touch ID); tunnels to connect
+    // are offered in a notification, and Touch ID is asked only if it is clicked
+    func applyAutoRules(on name: String) {
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [autoConnectID])
+        let unreadable = unreadableConfs(allTunnels)
+        let ruled = allTunnels.filter { autoRules[$0] != nil && unreadable[$0] == nil }
+        let toDown = ruled.filter { active.contains($0) && !autoRules[$0]!.wantsUp(on: name) }
+        let toUp = ruled.filter { !active.contains($0) && autoRules[$0]!.wantsUp(on: name) }
+        let place = network?.description ?? name
+
+        if !toDown.isEmpty {
+            notify("\(place): disconnecting " + toDown.joined(separator: ", "))
+            let cmds = toDown.reversed().map { "\(wgQuick) down \(wgQuickTarget($0)) || rc=1" }
+            runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc")
+        }
+        if !toUp.isEmpty {
+            notify("\(place): connect " + toUp.joined(separator: ", ") + "?",
+                   id: autoConnectID, userInfo: ["tunnels": toUp])
+        }
+    }
+
+    // Click on the auto-connect notification or its Connect button. The network may
+    // have changed meanwhile: only tunnels the current network still wants are connected.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        let content = response.notification.request.content
+        let tunnels = content.userInfo["tunnels"] as? [String] ?? []
+        let clicked = [UNNotificationDefaultActionIdentifier, "connect"].contains(response.actionIdentifier)
+        DispatchQueue.main.async {
+            defer { done() }
+            guard content.categoryIdentifier == self.autoConnectID, clicked,
+                  let name = self.network?.ruleName else { return }
+            let still = tunnels.filter { !self.active.contains($0) && autoRules[$0]?.wantsUp(on: name) == true }
+            if !still.isEmpty { self.bringUp(still) }
+        }
+    }
+
+    func notify(_ body: String, id: String = UUID().uuidString, userInfo: [String: Any] = [:]) {
+        let content = UNMutableNotificationContent()
+        content.title = "WireGuard"
+        content.body = body
+        content.threadIdentifier = "wgmenu"
+        content.userInfo = userInfo
+        if id == autoConnectID { content.categoryIdentifier = autoConnectID }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
+    @objc func openLocationSettings() {
+        location.requestIfNeeded()
+        _ = run("/usr/bin/open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"])
     }
 
     // True while a tunnel is too fresh (just up, just woken) to be declared stale
@@ -212,6 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         groups = loadGroups()                          // pick up config edits
+        if !autoRules.isEmpty { location.requestIfNeeded() }
         setStatus(readStatus(groups))
         menu.removeAllItems()
 
@@ -236,6 +329,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         menu.addItem(.separator())
+        if !autoRules.isEmpty {
+            if network == .wifiUnknownName {
+                let mi = NSMenuItem(title: "⚠︎ Auto-connect: Wi-Fi name unknown, allow Location for WGMenu…",
+                                    action: #selector(openLocationSettings), keyEquivalent: "")
+                mi.target = self
+                menu.addItem(mi)
+            } else {
+                menu.addItem(disabledItem("Network: " + (network?.description ?? "…")))
+            }
+        }
         menu.addItem(disabledItem("Connected:"))
         let up = allTunnels.filter(active.contains)
         if up.isEmpty { menu.addItem(disabledItem("  none")) }
@@ -342,7 +445,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             runPrivileged(cmds.joined(separator: " && "))
             return
         }
-        let missing = g.tunnels.filter { !active.contains($0) }
+        bringUp(g.tunnels.filter { !active.contains($0) })
+    }
+
+    // Brings tunnels up (one Touch ID), after a warning if their routes conflict
+    // with the active ones
+    func bringUp(_ missing: [String]) {
         let issues = conflicts(bringingUp: missing, alreadyUp: allTunnels.filter(active.contains))
         if !issues.isEmpty && !confirm("Routing Conflict",
                                        issues.joined(separator: "\n") + "\n\nThe affected traffic may go through the wrong tunnel.",

@@ -9,6 +9,7 @@ Unlike the official WireGuard app, **several tunnels can be up at the same time*
 - Colored icon when connected, with a short label per active tunnel (custom color per tunnel); standard menu bar color when not.
 - Status detection needs no root access and no sudoers rule.
 - macOS notification when a tunnel connects, disconnects, stops answering or recovers.
+- Optional auto-connect per tunnel depending on the Wi-Fi network (or Ethernet): disconnects right away, offers to connect in a notification.
 - Immediate re-check after waking from sleep or switching networks, without false "not responding" alerts, and **Reconnect Unresponsive** (⌘R) to bring stuck tunnels down and up with one Touch ID.
 - Warning before bringing up a tunnel whose routes conflict with an active one.
 - **Disconnect All** (⌘D) brings everything down with a single Touch ID.
@@ -77,6 +78,7 @@ After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
 | `Sources/Shell.swift` | Process and `sudo` helpers |
 | `Sources/Status.swift` | Active tunnels, handshakes, endpoints and traffic |
 | `Sources/Conflicts.swift` | `AllowedIPs` overlap detection |
+| `Sources/Network.swift` | Current network (Wi-Fi name, Ethernet), auto-connect rules, Location permission |
 | `Sources/AppDelegate.swift` | Menu bar item, menu, notifications, actions |
 
 ## Configuration
@@ -90,7 +92,7 @@ It is JSON with comments (`//` and `/* */`); trailing commas are accepted too. O
   "tunnels": [
     { "name": "work", "label": "WRK", "color": "blue" },
     { "name": "work-git", "color": "purple" },
-    { "name": "home", "label": "HOME", "color": "#2ecc71" }
+    { "name": "home", "label": "HOME", "color": "#2ecc71", "auto": { "except": ["MyBox"] } }
   ],
   "groups": [
     ["work", "work-git"]
@@ -117,6 +119,24 @@ When tunnels are up, the shield is filled and a short label is shown for each on
 - A tunnel that stopped answering turns orange and its label gets a `!` (e.g. `WRK!`), so it remains visible even if its own color is orange.
 
 The full names are in the tooltip and in the menu.
+
+### Auto-connect
+
+A tunnel's `auto` rule says on which networks it should be up:
+
+```jsonc
+{ "name": "work", "auto": { "except": ["MyBox", "Office 5G", "ethernet"] } },  // up everywhere except these
+{ "name": "lab",  "auto": { "only": ["Office 5G", "Office-Guests"] } }         // up only on these
+```
+
+Networks are Wi-Fi names (SSIDs, case-sensitive), or `ethernet` for any wired network. A tunnel can have `only` or `except`, not both.
+
+- Rules are applied when the network changes (and at launch), not continuously: a tunnel toggled by hand stays that way until the next change. A short drop back to the same network changes nothing.
+- Tunnels to **disconnect** go down right away, with a Touch ID, and a notification says why.
+- Tunnels to **connect** are offered in a notification: clicking it (or its **Connect** button) asks for Touch ID and brings them up, with the usual routing conflict warning. Nothing happens if it is ignored.
+- The network is the one carrying the default route. The current one is shown in the menu.
+
+Reading the Wi-Fi name needs the **Location** permission (macOS asks when a rule is first configured). Without it the menu shows a warning and rules are not applied on Wi-Fi. The app is ad-hoc signed, so macOS may ask again after a rebuild.
 
 ## How it works
 

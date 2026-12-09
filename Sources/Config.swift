@@ -55,6 +55,9 @@ var labels: [String: String] = [:]
 // Menu bar color of each tunnel, filled by loadGroups()
 var colors: [String: NSColor] = [:]
 
+// Auto-connect rule of each tunnel, filled by loadGroups()
+var autoRules: [String: AutoRule] = [:]
+
 let defaultColor = NSColor.systemRed
 let staleColor = NSColor.systemOrange
 

@@ -3,7 +3,8 @@
 // up at the same time.
 //
 // Sources:
-//   Config.swift     tunnel list (tunnels.conf), .conf lookup, labels, colors
+//   ConfigFile.swift config file (config.json5): parsing, migration
+//   Config.swift     .conf lookup, labels, colors
 //   Shell.swift      process and sudo helpers
 //   Status.swift     active tunnels, handshakes, endpoints and traffic
 //   Conflicts.swift  AllowedIPs overlap detection

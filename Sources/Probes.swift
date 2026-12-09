@@ -2,7 +2,7 @@ import Foundation
 
 // ---- Reachability checks (no root needed) -----------------------------------
 //
-// Declared in tunnels.conf with `check <tunnel> <target>` lines. A target is:
+// Declared in the config file with `checks: [...]` on a tunnel. A target is:
 //   10.0.0.1, fd00::1, git.internal   ping (ping6 for IPv6 literals)
 //   10.0.0.5:22, [fd00::5]:22          TCP connection
 //   https://intranet.example/health    HTTP(S) request: any HTTP response counts,

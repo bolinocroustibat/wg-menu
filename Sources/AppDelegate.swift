@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var statusKnown = false                            // no notification for the initial state
     let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
 
-    // Reachability checks (check lines in tunnels.conf)
+    // Reachability checks (`checks` in the config file)
     var probeResults: [String: [String: ProbeResult]] = [:]   // tunnel -> target -> last result
     var probeFailures: [String: Int] = [:]             // consecutive failed rounds
     var unreachable = Set<String>()                    // a check failed failuresBeforeAlert times
@@ -294,6 +294,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         setStatus(readStatus(groups))
         menu.removeAllItems()
 
+        for p in configProblems {
+            let mi = NSMenuItem(title: "⚠︎ Config: \(p)", action: #selector(editConfig), keyEquivalent: "")
+            mi.target = self
+            menu.addItem(mi)
+        }
+        if !configProblems.isEmpty { menu.addItem(.separator()) }
         if groups.isEmpty { menu.addItem(disabledItem("No tunnel configured")) }
         let unreadable = unreadableConfs(allTunnels)
         for (i, g) in groups.enumerated() {
@@ -345,7 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let show = NSMenuItem(title: "Status (wg show)…", action: #selector(showStatus), keyEquivalent: "")
         show.target = self
         menu.addItem(show)
-        let edit = NSMenuItem(title: "Edit Tunnel List…", action: #selector(editConfig), keyEquivalent: ",")
+        let edit = NSMenuItem(title: "Edit Config…", action: #selector(editConfig), keyEquivalent: ",")
         edit.target = self
         menu.addItem(edit)
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))

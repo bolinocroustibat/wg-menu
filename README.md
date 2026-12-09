@@ -73,42 +73,45 @@ After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
 | File | Contents |
 |---|---|
 | `Sources/main.swift` | Entry point |
-| `Sources/Config.swift` | Tunnel list (`tunnels.conf`), `.conf` lookup, labels, colors |
+| `Sources/ConfigFile.swift` | Config file (`config.json5`): parsing, migration from `tunnels.conf` |
+| `Sources/Config.swift` | `.conf` lookup, labels, colors |
 | `Sources/Shell.swift` | Process and `sudo` helpers |
 | `Sources/Status.swift` | Active tunnels, handshakes, endpoints and traffic |
 | `Sources/Conflicts.swift` | `AllowedIPs` overlap detection |
 | `Sources/Probes.swift` | Reachability checks (ping, TCP, HTTP) |
 | `Sources/AppDelegate.swift` | Menu bar item, menu, notifications, actions |
 
-## Configuring the tunnel list
+## Configuration
 
-Edit `~/.config/wgmenu/tunnels.conf`, or use **Edit Tunnel List…** in the menu. The file is re-read every time the menu opens, so no rebuild or restart is needed.
+Edit `~/.config/wgmenu/config.json5`, or use **Edit Config…** (⌘,) in the menu. The file is re-read every time the menu opens, so no rebuild or restart is needed.
 
-One menu entry per line. Several tunnel names on the same line are brought up together (in order) and down together (in reverse order). Names are the `.conf` file names without the extension, looked up in all the directories listed above. Lines starting with `#` are comments.
+It is [JSON5](https://json5.org): JSON with comments, trailing commas and unquoted keys. On first launch it is generated with one entry per `.conf` file found (or converted from the old `tunnels.conf`, kept as `tunnels.conf.bak`):
 
-On first launch the file is generated with one entry per `.conf` file found:
-
+```json5
+{
+  tunnels: [
+    { name: "work", label: "WRK", color: "blue", checks: ["https://intranet.example.org/"] },
+    { name: "work-git", color: "purple" },
+    { name: "home", label: "HOME", color: "#2ecc71", checks: ["192.168.1.10:22"] },
+  ],
+  groups: [
+    ["work", "work-git"],
+  ],
+}
 ```
-home
-work
-work-git
-```
 
-Each entry is a separate toggle, and any number of them can be up at the same time. To bring several tunnels up with a single click (and a single Touch ID), put them on the same line, e.g. `work work-git`.
+- `tunnels`: one menu entry per tunnel, in this order. Each entry is a separate toggle, and any number of them can be up at the same time. Only `name` is required: the `.conf` file name without the extension, looked up in all the directories listed above.
+- `groups` (optional): tunnels brought up together with a single click and a single Touch ID (in order), and down together (in reverse order). A grouped tunnel appears only as its group, at the position of its first member in `tunnels`.
+
+Tunnels found on disk but not listed in the file are added at the end of the menu, so a new `.conf` shows up without editing anything. Delete the file to regenerate it.
+
+Mistakes (syntax error, unknown key, unknown color…) are listed at the top of the menu; clicking one opens the file. On a syntax error the app keeps using the last valid config.
 
 ### Menu bar labels and colors
 
-When tunnels are up, the shield is filled and a short label is shown for each one. By default the label is the initials of the dash-separated parts of the name (`work` → `W`, `work-git` → `WG`, `home` → `H`); if two tunnels would get the same initials, their full names are used.
+When tunnels are up, the shield is filled and a short label is shown for each one. By default the label is the initials of the dash-separated parts of the name (`work` → `W`, `work-git` → `WG`, `home` → `H`); if two tunnels would get the same initials, their full names are used. Set `label` to choose another one.
 
-Each tunnel can also have its own color (red by default). The full syntax is `name:label:color`; leave the label empty to keep the default one (`name::color`):
-
-```
-work:WRK:blue
-work-git::purple
-home:HOME:#2ecc71
-```
-
-Colors: `red`, `orange`, `yellow`, `green`, `mint`, `teal`, `cyan`, `blue`, `indigo`, `purple`, `pink`, `brown`, `gray`, `white`, or a hex value (`#ff8800`).
+`color` (red by default): `red`, `orange`, `yellow`, `green`, `mint`, `teal`, `cyan`, `blue`, `indigo`, `purple`, `pink`, `brown`, `gray`, `white`, or a hex value (`#ff8800`).
 
 - Each label is drawn in its tunnel's color, and so is its dot in the menu.
 - With several tunnels up, labels are joined with `+` (e.g. `W+WG+H`).
@@ -119,15 +122,7 @@ The full names are in the tooltip and in the menu.
 
 ### Reachability checks
 
-The handshake only proves that the WireGuard peer answers. To check that something behind the tunnel is actually reachable, add `check` lines (they are not menu entries):
-
-```
-check work 10.0.0.1
-check work https://intranet.example.org/
-check home 192.168.1.10:22
-```
-
-Targets:
+The handshake only proves that the WireGuard peer answers. To check that something behind the tunnel is actually reachable, list targets in the tunnel's `checks`:
 
 - `10.0.0.1`, `fd00::1` or `git.internal`: ping.
 - `10.0.0.5:22` or `[fd00::5]:22`: TCP connection to that port.
@@ -135,9 +130,7 @@ Targets:
 
 Checks run while their tunnel is up: every 30 seconds, every 5 seconds after a failure, and right away after a wake or a network change. When any check of a tunnel fails twice in a row, the tunnel turns orange with a `!` like an unresponsive one, and a notification says which target failed. The last result of each check (status and response time) is shown under the tunnel in the menu. Checks need no sudoers rule.
 
-Pick targets that are routed through the tunnel (inside its `AllowedIPs`), otherwise the check tests your regular network. A tunnel named `check` can't be the first name of a three-name line.
-
-Tunnels found on disk but not listed in the file are added to the menu automatically, one entry each, so a new `.conf` shows up without editing anything. Delete the file to regenerate it.
+Pick targets that are routed through the tunnel (inside its `AllowedIPs`), otherwise the check tests your regular network.
 
 ## How it works
 

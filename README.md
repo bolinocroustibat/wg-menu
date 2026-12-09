@@ -9,6 +9,8 @@ Unlike the official WireGuard app, **several tunnels can be up at the same time*
 - Colored icon when connected, with a short label per active tunnel (custom color per tunnel); standard menu bar color when not.
 - Status detection needs no root access and no sudoers rule.
 - macOS notification when a tunnel connects, disconnects, stops answering or recovers.
+- Optional reachability checks per tunnel (ping, TCP port or internal URL), no root needed.
+- Immediate re-check after waking from sleep or switching networks, without false "not responding" alerts, and **Reconnect Unresponsive** (⌘R) to bring stuck tunnels down and up with one Touch ID.
 - Warning before bringing up a tunnel whose routes conflict with an active one.
 - **Disconnect All** (⌘D) brings everything down with a single Touch ID.
 - Under each active tunnel: IP, interface, endpoint, traffic received/sent and uptime.
@@ -75,6 +77,7 @@ After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
 | `Sources/Shell.swift` | Process and `sudo` helpers |
 | `Sources/Status.swift` | Active tunnels, handshakes, endpoints and traffic |
 | `Sources/Conflicts.swift` | `AllowedIPs` overlap detection |
+| `Sources/Probes.swift` | Reachability checks (ping, TCP, HTTP) |
 | `Sources/AppDelegate.swift` | Menu bar item, menu, notifications, actions |
 
 ## Configuring the tunnel list
@@ -114,6 +117,26 @@ Colors: `red`, `orange`, `yellow`, `green`, `mint`, `teal`, `cyan`, `blue`, `ind
 
 The full names are in the tooltip and in the menu.
 
+### Reachability checks
+
+The handshake only proves that the WireGuard peer answers. To check that something behind the tunnel is actually reachable, add `check` lines (they are not menu entries):
+
+```
+check work 10.0.0.1
+check work https://intranet.example.org/
+check home 192.168.1.10:22
+```
+
+Targets:
+
+- `10.0.0.1`, `fd00::1` or `git.internal`: ping.
+- `10.0.0.5:22` or `[fd00::5]:22`: TCP connection to that port.
+- `http://…` or `https://…`: HTTP request. Any HTTP response counts as reachable, even a 404 or 500, and self-signed certificates are accepted. Use this when ICMP is filtered.
+
+Checks run while their tunnel is up: every 30 seconds, every 5 seconds after a failure, and right away after a wake or a network change. When any check of a tunnel fails twice in a row, the tunnel turns orange with a `!` like an unresponsive one, and a notification says which target failed. The last result of each check (status and response time) is shown under the tunnel in the menu. Checks need no sudoers rule.
+
+Pick targets that are routed through the tunnel (inside its `AllowedIPs`), otherwise the check tests your regular network. A tunnel named `check` can't be the first name of a three-name line.
+
 Tunnels found on disk but not listed in the file are added to the menu automatically, one entry each, so a new `.conf` shows up without editing anything. Delete the file to regenerate it.
 
 ## How it works
@@ -123,6 +146,7 @@ Tunnels found on disk but not listed in the file are added to the menu automatic
 - **Notifications**: when the status check sees a tunnel appear, disappear, stop answering or recover, a notification lists what changed and what is still up. macOS asks for permission on first launch; to get banners that go away by themselves rather than alerts that stay until clicked, pick **Banners** in System Settings > Notifications > WGMenu.
 - **Details**: IP comes from the `.conf`, endpoint and traffic from `wg show`. Uptime is counted from when the app saw the tunnel come up; for tunnels already up when the app started it shows `up > …`.
 - **Health**: a tunnel is shown in orange (label and shield) and reported as not answering when its latest handshake is older than 200 s, or when it has had no handshake 30 s after coming up. This relies on `PersistentKeepalive` (which renews the handshake about every 2 minutes); without it an idle tunnel would look dead.
+- **Sleep and network changes**: on wake, or when the physical network changes (Wi-Fi switch, Ethernet plugged; tunnel interfaces are ignored), the status and checks run immediately instead of at the next tick. The checks send traffic, which also triggers a fresh handshake. For the next 45 s, tunnels can recover but aren't reported as unresponsive, since their old handshake is expected to be stale. **Reconnect Unresponsive** (⌘R, shown only when needed) runs `wg-quick down` then `up` for each orange tunnel with a single Touch ID.
 - **Conflicts**: before bringing tunnels up, their `AllowedIPs` are compared with the active ones. A catch-all (`0.0.0.0/0`, `::/0`) next to specific ranges is a normal split tunnel and is accepted. Two catch-alls, or two overlapping specific ranges, trigger a warning with "Connect Anyway" / "Cancel".
 - **Disconnect All** runs every `wg-quick down` in one `sudo` call and keeps going if one fails.
 - **Status (wg show)…** runs `sudo wg show` and asks for Touch ID.

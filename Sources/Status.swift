@@ -101,3 +101,4 @@ func formatDuration(_ t: TimeInterval) -> String {
 // past REJECT_AFTER_TIME (180 s) the session is dead.
 let staleAfter: TimeInterval = 200
 let graceAfterUp: TimeInterval = 30                    // time allowed for the first handshake
+let graceAfterWake: TimeInterval = 45                  // after sleep or a network change

@@ -17,6 +17,9 @@ import Cocoa
 //     work:WRK:blue work-git::purple
 //     home:HOME:#2ecc71
 //
+// A line `check <tunnel> <target>` is not a menu entry: it declares a
+// reachability check run while that tunnel is up (see Probes.swift).
+//
 // If the file does not exist, it is created with one entry per *.conf file
 // found in the WireGuard config directories (see confDirs).
 
@@ -73,6 +76,9 @@ var labels: [String: String] = [:]
 
 // Menu bar color of each tunnel, filled by loadGroups()
 var colors: [String: NSColor] = [:]
+// Reachability check targets of each tunnel, filled by loadGroups()
+var checks: [String: [String]] = [:]
+
 let defaultColor = NSColor.systemRed
 let staleColor = NSColor.systemOrange
 
@@ -107,6 +113,8 @@ func loadGroups() -> [Group] {
         # \(confDirs.joined(separator: ", "))
         # Menu bar label: initials by default (work-git -> WG), or name:label.
         # Color (default red): name:label:color or name::color, e.g. blue, green, #ff8800.
+        # Reachability check while a tunnel is up: check <tunnel> <ip|host|host:port|url>,
+        # e.g. check work 10.0.0.1 / check work https://intranet.example/
 
         """
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(),
@@ -119,9 +127,16 @@ func loadGroups() -> [Group] {
     let valid = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_+.-"))
     var custom: [String: String] = [:]
     var customColors: [String: NSColor] = [:]
+    var customChecks: [String: [String]] = [:]
     var groups: [Group] = text.split(separator: "\n").compactMap { line in
         let l = line.trimmingCharacters(in: .whitespaces)
         if l.isEmpty || l.hasPrefix("#") { return nil }
+        // "check <tunnel> <target>": reachability check, not a menu entry
+        let tokens = l.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        if tokens.count == 3, tokens[0] == "check" {
+            if isValidCheckTarget(tokens[2]) { customChecks[tokens[1], default: []].append(tokens[2]) }
+            return nil
+        }
         var names: [String] = []
         for token in l.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
             // name[:label[:color]], empty parts allowed (name::color)
@@ -150,6 +165,7 @@ func loadGroups() -> [Group] {
     }
     labels = result
     colors = customColors
+    checks = customChecks
     return groups
 }
 

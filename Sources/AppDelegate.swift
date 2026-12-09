@@ -1,4 +1,5 @@
 import Cocoa
+import Network
 import UserNotifications
 
 // ---- App ---------------------------------------------------------------------
@@ -16,6 +17,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var statusKnown = false                            // no notification for the initial state
     let queue = DispatchQueue(label: "wgmenu.queue")   // serializes wg-quick calls
 
+    // Reachability checks (check lines in tunnels.conf)
+    var probeResults: [String: [String: ProbeResult]] = [:]   // tunnel -> target -> last result
+    var probeFailures: [String: Int] = [:]             // consecutive failed rounds
+    var unreachable = Set<String>()                    // a check failed failuresBeforeAlert times
+    var probing = false
+    var lastProbe = Date.distantPast
+    let probeQueue = DispatchQueue(label: "wgmenu.probes")
+
+    // After a wake or a network change, sessions need a fresh handshake: during this
+    // window tunnels can recover but are not newly reported as unresponsive.
+    var quietUntil = Date.distantPast
+    var networkSignature: String? = nil
+    let pathMonitor = NWPathMonitor()
+
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)          // no Dock icon
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -27,7 +42,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         center.requestAuthorization(options: [.alert]) { _, _ in }
         groups = loadGroups()
         refresh()
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refresh()
+            self?.probeIfDue()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.networkMayHaveChanged()
+        }
+        // Physical network changes (Wi-Fi switch, Ethernet plugged…). utun interfaces
+        // are ignored, otherwise every tunnel going up or down would count.
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let names = path.availableInterfaces.filter { $0.type != .other }.map(\.name).sorted()
+            let sig = "\(path.status) " + names.joined(separator: ",")
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let changed = self.networkSignature != nil && self.networkSignature != sig
+                self.networkSignature = sig
+                if changed { self.networkMayHaveChanged() }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "wgmenu.path"))
+    }
+
+    // Wake from sleep or network change: check right away instead of waiting for the
+    // next tick. Probes also send traffic, which triggers a new handshake.
+    func networkMayHaveChanged() {
+        quietUntil = Date().addingTimeInterval(graceAfterWake)
+        refresh()
+        runProbes()
+    }
+
+    // True while a tunnel is too fresh (just up, just woken) to be declared unhealthy
+    func inGrace(_ t: String, _ now: Date = Date()) -> Bool {
+        now < quietUntil || now.timeIntervalSince(upSince[t] ?? now) <= graceAfterUp
     }
 
     var allTunnels: [String] {
@@ -65,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 let last = hs[iface] ?? .distantPast
                 handshakes[t] = last
                 if now.timeIntervalSince(last) > staleAfter,
-                   now.timeIntervalSince(upSince[t] ?? now) > graceAfterUp { newStale.insert(t) }
+                   !inGrace(t, now) || stale.contains(t) { newStale.insert(t) }
             }
         }
         let wentStale = allTunnels.filter { newStale.contains($0) && !stale.contains($0) }
@@ -75,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         active = names
         stale = newStale
         statusKnown = true
+        // Checks of tunnels that went down are forgotten; new ones are checked soon
+        for t in wentDown { probeResults[t] = nil; probeFailures[t] = nil; unreachable.remove(t) }
+        if wentUp.contains(where: { checks[$0] != nil }) { lastProbe = .distantPast }
         updateIcon()
         guard notify else { return }
 
@@ -83,8 +134,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if !wentDown.isEmpty { lines.append("Disconnected: " + wentDown.joined(separator: ", ")) }
         if !wentStale.isEmpty { lines.append("Not responding: " + wentStale.map(describeStale).joined(separator: ", ")) }
         if !recovered.isEmpty { lines.append("Responding again: " + recovered.joined(separator: ", ")) }
+        post(lines)
+    }
+
+    // One notification listing what changed, and what is still up as subtitle
+    func post(_ lines: [String]) {
         guard !lines.isEmpty else { return }
-        let up = allTunnels.filter(names.contains)
+        let up = allTunnels.filter(active.contains)
         let content = UNMutableNotificationContent()
         content.title = "WireGuard"
         content.body = lines.joined(separator: "\n")
@@ -99,6 +155,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard let last = handshakes[t], last != .distantPast else { return "\(t) (no handshake)" }
         let mins = Int(Date().timeIntervalSince(last) / 60)
         return "\(t) (last handshake \(mins) min ago)"
+    }
+
+    // "work (10.0.0.1: no reply)"
+    func describeUnreachable(_ t: String) -> String {
+        let failed = (checks[t] ?? []).filter { probeResults[t]?[$0]?.ok == false }
+            .map { "\($0): \(probeResults[t]![$0]!.detail)" }
+        return failed.isEmpty ? t : "\(t) (\(failed.joined(separator: ", ")))"
+    }
+
+    func describeProblem(_ t: String) -> String {
+        stale.contains(t) ? describeStale(t) : unreachable.contains(t) ? describeUnreachable(t) : t
+    }
+
+    var unhealthy: Set<String> { stale.union(unreachable) }
+
+    // ---- Reachability checks ----
+
+    func probeIfDue() {
+        let anyFailing = probeFailures.values.contains { $0 > 0 }
+        if Date().timeIntervalSince(lastProbe) >= (anyFailing ? recheckInterval : checkInterval) { runProbes() }
+    }
+
+    // Runs every check of the active tunnels in parallel, then updates the state
+    func runProbes() {
+        let jobs = allTunnels.filter(active.contains).flatMap { t in (checks[t] ?? []).map { (t, $0) } }
+        guard !probing, !jobs.isEmpty else { return }
+        probing = true
+        lastProbe = Date()
+        probeQueue.async {
+            var results = [ProbeResult?](repeating: nil, count: jobs.count)
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: jobs.count) { i in
+                let r = probe(jobs[i].1)
+                lock.lock(); results[i] = r; lock.unlock()
+            }
+            DispatchQueue.main.async {
+                var byTunnel: [String: [String: ProbeResult]] = [:]
+                for (i, job) in jobs.enumerated() { byTunnel[job.0, default: [:]][job.1] = results[i] }
+                self.probing = false
+                self.lastProbe = Date()
+                self.setProbeResults(byTunnel)
+            }
+        }
+    }
+
+    // A tunnel becomes unreachable after failuresBeforeAlert failed rounds outside its
+    // grace period, and reachable again as soon as every check passes
+    func setProbeResults(_ byTunnel: [String: [String: ProbeResult]]) {
+        var newlyDown: [String] = [], back: [String] = []
+        for (t, results) in byTunnel where active.contains(t) {
+            probeResults[t] = results
+            if results.values.allSatisfy(\.ok) {
+                probeFailures[t] = 0
+                if unreachable.remove(t) != nil { back.append(t) }
+            } else if !inGrace(t) {
+                probeFailures[t, default: 0] += 1
+                if probeFailures[t]! >= failuresBeforeAlert, unreachable.insert(t).inserted { newlyDown.append(t) }
+            }
+        }
+        updateIcon()
+        var lines: [String] = []
+        if !newlyDown.isEmpty { lines.append("Not reachable: " + newlyDown.map(describeUnreachable).joined(separator: ", ")) }
+        if !back.isEmpty { lines.append("Reachable again: " + back.joined(separator: ", ")) }
+        post(lines)
     }
 
     // Show banners even though the app counts as "frontmost" while its menu is open
@@ -116,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     // Each tunnel's color (orange when it stopped answering)
-    func color(of t: String) -> NSColor { stale.contains(t) ? staleColor : (colors[t] ?? defaultColor) }
+    func color(of t: String) -> NSColor { unhealthy.contains(t) ? staleColor : (colors[t] ?? defaultColor) }
 
     // Nothing up: standard menu bar shield (white/black, follows the system).
     // Something up: filled shield + one label per tunnel in the tunnel's color.
@@ -131,12 +251,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         button.imagePosition = .imageLeading
         button.imageHugsTitle = true                   // no gap between icon and labels
         button.toolTip = up.isEmpty ? "WireGuard: no tunnel"
-            : "WireGuard: " + up.map { stale.contains($0) ? describeStale($0) : $0 }.joined(separator: ", ")
+            : "WireGuard: " + up.map(describeProblem).joined(separator: ", ")
 
         let symbol = up.isEmpty ? "lock.shield" : "lock.shield.fill"
         var img = NSImage(systemSymbolName: symbol, accessibilityDescription: "WireGuard")
         let upColors = up.map(color(of:))
-        let shieldColor: NSColor? = !stale.isEmpty ? staleColor
+        let shieldColor: NSColor? = up.contains(where: unhealthy.contains) ? staleColor
             : (upColors.first.map { c in upColors.allSatisfy { $0 == c } ? c : nil } ?? nil)
         if let c = shieldColor {
             img = img?.withSymbolConfiguration(.init(paletteColors: [c]))
@@ -155,7 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 title.append(NSAttributedString(string: "+", attributes: [
                     .font: font, .foregroundColor: shieldColor ?? NSColor.systemGray]))
             }
-            let text = (labels[t] ?? t) + (stale.contains(t) ? "!" : "")
+            let text = (labels[t] ?? t) + (unhealthy.contains(t) ? "!" : "")
             title.append(NSAttributedString(string: text, attributes: [.foregroundColor: color(of: t), .font: font]))
         }
         button.attributedTitle = title
@@ -198,9 +318,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let mi = disabledItem("")
             let font = NSFont.menuFont(ofSize: 0)      // attributed titles default to a smaller font
             let line = NSMutableAttributedString(string: "  ", attributes: [.font: font])
-            line.append(NSAttributedString(string: stale.contains(t) ? "⚠︎" : "●",
+            line.append(NSAttributedString(string: unhealthy.contains(t) ? "⚠︎" : "●",
                                            attributes: [.foregroundColor: color(of: t), .font: font]))
-            line.append(NSAttributedString(string: " " + (stale.contains(t) ? describeStale(t) : t),
+            line.append(NSAttributedString(string: " " + describeProblem(t),
                                            attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: font]))
             mi.attributedTitle = line
             menu.addItem(mi)
@@ -208,6 +328,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         if !up.isEmpty && !healthAvailable {
             menu.addItem(disabledItem("  (health check unavailable: sudoers rule missing)"))
+        }
+        let unhealthyUp = up.filter(unhealthy.contains)
+        if !unhealthyUp.isEmpty {
+            let re = NSMenuItem(title: "Reconnect Unresponsive (\(unhealthyUp.joined(separator: ", ")))",
+                                action: #selector(reconnectUnhealthy), keyEquivalent: "r")
+            re.target = self
+            menu.addItem(re)
         }
         let downAll = NSMenuItem(title: "Disconnect All", action: #selector(disconnectAll), keyEquivalent: "d")
         downAll.target = self
@@ -244,16 +371,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             last.append(upBeforeLaunch.contains(t) ? "up > \(dur)" : "up \(dur)")
         }
         if !last.isEmpty { lines.append(last.joined(separator: " · ")) }
+        for target in checks[t] ?? [] { lines.append(describeProbe(target, probeResults[t]?[target])) }
         return lines
     }
 
     // Runs a shell command as root (one Touch ID), then refreshes the status
-    func runPrivileged(_ command: String) {
+    // `onSuccess` runs on the main thread before the new status is applied
+    func runPrivileged(_ command: String, onSuccess: (() -> Void)? = nil) {
         let g = groups
         queue.async {
             let r = sudo(command)
             let status = self.readStatus(g)
             DispatchQueue.main.async {
+                if r.status == 0 { onSuccess?() }
                 self.setStatus(status)
                 if r.status != 0 && !r.output.contains("-128") {   // -128 = user cancelled
                     self.alert("WireGuard Error", r.output)
@@ -301,6 +431,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard !up.isEmpty else { return }
         let cmds = up.map { "\(wgQuick) down \(wgQuickTarget($0)) || rc=1" }
         runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc")
+    }
+
+    // Brings unresponsive tunnels down and up again, with a single Touch ID.
+    // They get a fresh grace period, since the status check may not see them go down.
+    @objc func reconnectUnhealthy() {
+        let ts = allTunnels.filter { active.contains($0) && unhealthy.contains($0) }
+        guard !ts.isEmpty else { return }
+        let cmds = ts.map { "{ \(wgQuick) down \(wgQuickTarget($0)); \(wgQuick) up \(wgQuickTarget($0)); } || rc=1" }
+        runPrivileged("rc=0; " + cmds.joined(separator: "; ") + "; exit $rc") {
+            let now = Date()
+            for t in ts {
+                self.upSince[t] = now
+                self.upBeforeLaunch.remove(t)
+                self.probeFailures[t] = 0
+                self.unreachable.remove(t)
+                self.stale.remove(t)
+            }
+            self.lastProbe = .distantPast
+        }
     }
 
     @objc func showStatus() {

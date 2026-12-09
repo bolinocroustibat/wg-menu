@@ -2,15 +2,16 @@ import Cocoa
 
 // ---- Config file -------------------------------------------------------------
 //
-// ~/.config/wgmenu/config.json5, re-read every time the menu opens (no rebuild
-// needed). JSON5: comments and trailing commas allowed, keys need no quotes.
+// ~/.config/wgmenu/config.jsonc, re-read every time the menu opens (no rebuild
+// needed). JSON with comments; trailing commas are accepted too (the file is
+// read with JSONDecoder's JSON5 mode, a superset of JSONC).
 //
 //     {
-//       tunnels: [
-//         { name: "work", label: "WRK", color: "blue" },
-//         { name: "home" },
+//       "tunnels": [
+//         { "name": "work", "label": "WRK", "color": "blue" },
+//         { "name": "home" }
 //       ],
-//       groups: [["work", "work-git"]],
+//       "groups": [["work", "work-git"]]
 //     }
 //
 // tunnels: one menu entry per tunnel, in this order. Only `name` (the .conf
@@ -24,7 +25,7 @@ import Cocoa
 // tunnels.conf (kept as tunnels.conf.bak), or generated from the .conf files.
 
 let configDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/wgmenu")
-let configURL = configDir.appendingPathComponent("config.json5")
+let configURL = configDir.appendingPathComponent("config.jsonc")
 let legacyConfigURL = configDir.appendingPathComponent("tunnels.conf")
 
 struct TunnelEntry: Decodable {
@@ -181,7 +182,7 @@ func createConfigIfMissing() {
     if let text = try? String(contentsOf: legacyConfigURL, encoding: .utf8) {
         (tunnels, groups) = parseLegacy(text)
     }
-    guard (try? json5(tunnels, groups).write(to: configURL, atomically: true, encoding: .utf8)) != nil
+    guard (try? jsonc(tunnels, groups).write(to: configURL, atomically: true, encoding: .utf8)) != nil
     else { return }
     if fm.fileExists(atPath: legacyConfigURL.path) {
         let bak = legacyConfigURL.appendingPathExtension("bak")
@@ -220,10 +221,15 @@ func quoted(_ s: String) -> String {
     "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
 
-func json5(_ tunnels: [TunnelEntry], _ groups: [[String]]) -> String {
+func jsonc(_ tunnels: [TunnelEntry], _ groups: [[String]]) -> String {
+    let entries = tunnels.map { t -> String in
+        var fields = ["\"name\": \(quoted(t.name))"]
+        if let l = t.label { fields.append("\"label\": \(quoted(l))") }
+        if let c = t.color { fields.append("\"color\": \(quoted(c))") }
+        return "    { " + fields.joined(separator: ", ") + " }"
+    }
     var out = """
-    // WGMenu configuration (JSON5: comments and trailing commas allowed).
-    // Re-read every time the menu opens.
+    // WGMenu configuration (JSON with comments). Re-read every time the menu opens.
     //
     // tunnels: one menu entry per tunnel, in this order. Only "name" is required
     // (the .conf file name without .conf). Optional:
@@ -234,20 +240,14 @@ func json5(_ tunnels: [TunnelEntry], _ groups: [[String]]) -> String {
     //         A grouped tunnel appears only as its group.
     // .conf files not listed here are added at the end of the menu.
     {
-      tunnels: [
+      "tunnels": [
 
     """
-    for t in tunnels {
-        var fields = ["name: \(quoted(t.name))"]
-        if let l = t.label { fields.append("label: \(quoted(l))") }
-        if let c = t.color { fields.append("color: \(quoted(c))") }
-        out += "    { " + fields.joined(separator: ", ") + " },\n"
-    }
-    out += "  ],\n"
+    out += entries.joined(separator: ",\n") + "\n  ]"
     if !groups.isEmpty {
-        out += "  groups: [\n"
-        for g in groups { out += "    [" + g.map(quoted).joined(separator: ", ") + "],\n" }
-        out += "  ],\n"
+        out += ",\n  \"groups\": [\n"
+        out += groups.map { "    [" + $0.map(quoted).joined(separator: ", ") + "]" }.joined(separator: ",\n")
+        out += "\n  ]"
     }
-    return out + "}\n"
+    return out + "\n}\n"
 }

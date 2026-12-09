@@ -3,7 +3,7 @@
 // up at the same time.
 //
 // Sources:
-//   ConfigFile.swift config file (config.json5): parsing, migration
+//   ConfigFile.swift config file (config.jsonc): parsing, migration
 //   Config.swift     .conf lookup, labels, colors
 //   Shell.swift      process and sudo helpers
 //   Status.swift     active tunnels, handshakes, endpoints and traffic

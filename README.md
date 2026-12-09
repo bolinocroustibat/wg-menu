@@ -72,7 +72,7 @@ After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
 | File | Contents |
 |---|---|
 | `Sources/main.swift` | Entry point |
-| `Sources/ConfigFile.swift` | Config file (`config.json5`): parsing, migration from `tunnels.conf` |
+| `Sources/ConfigFile.swift` | Config file (`config.jsonc`): parsing, migration from `tunnels.conf` |
 | `Sources/Config.swift` | `.conf` lookup, labels, colors |
 | `Sources/Shell.swift` | Process and `sudo` helpers |
 | `Sources/Status.swift` | Active tunnels, handshakes, endpoints and traffic |
@@ -81,20 +81,20 @@ After a code change: `pkill WGMenu; ./build.sh && open WGMenu.app`
 
 ## Configuration
 
-Edit `~/.config/wgmenu/config.json5`, or use **Edit Config…** (⌘,) in the menu. The file is re-read every time the menu opens, so no rebuild or restart is needed.
+Edit `~/.config/wgmenu/config.jsonc`, or use **Edit Config…** (⌘,) in the menu. The file is re-read every time the menu opens, so no rebuild or restart is needed.
 
-It is [JSON5](https://json5.org): JSON with comments, trailing commas and unquoted keys. On first launch it is generated with one entry per `.conf` file found (or converted from the old `tunnels.conf`, kept as `tunnels.conf.bak`):
+It is JSON with comments (`//` and `/* */`); trailing commas are accepted too. On first launch it is generated with one entry per `.conf` file found (or converted from the old `tunnels.conf`, kept as `tunnels.conf.bak`):
 
-```json5
+```jsonc
 {
-  tunnels: [
-    { name: "work", label: "WRK", color: "blue" },
-    { name: "work-git", color: "purple" },
-    { name: "home", label: "HOME", color: "#2ecc71" },
+  "tunnels": [
+    { "name": "work", "label": "WRK", "color": "blue" },
+    { "name": "work-git", "color": "purple" },
+    { "name": "home", "label": "HOME", "color": "#2ecc71" }
   ],
-  groups: [
-    ["work", "work-git"],
-  ],
+  "groups": [
+    ["work", "work-git"]
+  ]
 }
 ```
 

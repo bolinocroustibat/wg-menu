@@ -164,6 +164,16 @@ Reading the Wi-Fi name needs the **Location** permission (macOS asks when a rule
 
 ## TODO
 
+### Restore a DNS left by a tunnel
+
+`wg-quick` keeps the previous DNS of each network service only in the memory of its background monitor. If the monitor dies (killed, or the Mac restarted with the tunnel up), nothing puts it back and the tunnel's unreachable DNS stays (see Troubleshooting).
+
+- **Back up before `up`**: before bringing up a tunnel with a `DNS =` line, save the DNS servers and search domains of every network service to a file (e.g. `~/Library/Application Support/WGMenu/dns-backup.json`), so it survives a restart.
+- **Detect**: at launch and on each status check, look for a network service whose DNS servers belong to a tunnel that is down, while no active tunnel uses them (e.g. Wi-Fi on `172.17.0.1` with `bolino` down). Wait about 10 s after a tunnel goes down, so `wg-quick` restores it itself in the normal case. At launch no tunnel is up yet, which covers the restart case.
+- **Restore**: put back the backup, or automatic DNS (`networksetup -setdnsservers <service> Empty`, same for search domains) when there is none, and post a notification ("bolino's DNS left on Wi-Fi, restored"). No Touch ID needed: `networksetup -setdnsservers` works without `sudo` for an admin user.
+- Limits: tunnels brought up outside WGMenu have no backup, so a manually set DNS (e.g. `1.1.1.1`) would be replaced by automatic DNS. A tunnel's DNS set on purpose while it is down would be removed (unlikely with internal addresses).
+- The Swift port of `wg-quick` (below) would make this unnecessary, since WGMenu would then handle the DNS itself.
+
 ### Drop the wireguard-tools dependency
 
 Goal: no Homebrew, no bash 4+, no `wireguard-tools`, while keeping standard `.conf` files, `sudo` with Touch ID, the ad-hoc signature and a plain `swiftc` build. A Network Extension with WireGuardKit (like the official app) would also remove `sudo`, but it needs a paid Apple developer account, notarization, an Xcode project and VPN profiles instead of `.conf` files, so it is out of scope.

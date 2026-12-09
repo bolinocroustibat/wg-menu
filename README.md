@@ -158,3 +158,55 @@ Reading the Wi-Fi name needs the **Location** permission (macOS asks when a rule
 - **Touch ID is never offered**: check `/etc/pam.d/sudo_local`. With a closed lid and an external display, only the password works.
 - **Tunnel in `/etc/wireguard` missing from the menu or never shown as up**: that directory and its files are usually root-only. The app runs as your user, so it can't list or read them. Make the directory readable and the files yours: `sudo chmod 755 /etc/wireguard && sudo chown $USER /etc/wireguard/*.conf` (keep the files `600`, they contain your private keys). See *Recommended config location*. A tunnel whose config file exists but can't be read shows a warning under its menu entry; clicking the entry offers to fix the ownership (one Touch ID).
 - **Icon missing**: the menu bar may be full (notch). Hide another icon.
+
+## TODO
+
+### Drop the wireguard-tools dependency
+
+Goal: no Homebrew, no bash 4+, no `wireguard-tools`, while keeping standard `.conf` files, `sudo` with Touch ID, the ad-hoc signature and a plain `swiftc` build. A Network Extension with WireGuardKit (like the official app) would also remove `sudo`, but it needs a paid Apple developer account, notarization, an Xcode project and VPN profiles instead of `.conf` files, so it is out of scope.
+
+What the app uses today:
+
+- `wg-quick`, a bash script that creates the `utun` interface, applies the config, sets addresses, routes and DNS, runs `PreUp`/`PostUp`/`PreDown`/`PostDown`, and keeps the endpoint route and DNS in place when the network changes (background monitor).
+- `wireguard-go`, started by `wg-quick`: the userspace WireGuard implementation.
+- `wg`, only for `wg show` (handshakes, endpoints, traffic). It just talks to the UAPI socket `/var/run/wireguard/utunN.sock` with a simple text protocol.
+
+Plan, in steps:
+
+1. **Replace `wg`**: talk to the UAPI socket directly in Swift (`get=1`, then `key=value` lines). The socket is root-owned, so this still goes through `sudo` (or a small helper). The code is reused in step 2.
+2. **Replace `wg-quick` with a Swift port and bundle `wireguard-go`**: build `wireguard-go` (MIT, `go build`) into `WGMenu.app/Contents/Resources`, start it on a new `utun`, configure it over UAPI, then set addresses, MTU, routes (`ifconfig`, `route`) and DNS (`networksetup`). Tricky parts: the endpoint route and DNS monitor on network changes, restoring the previous DNS on `down`, and the hooks (run them through `/bin/sh`). Trade-off: we maintain our own `wg-quick`, and `wireguard-go` updates need a rebuild of the app.
+
+Coexistence with `wireguard-tools`: users must be able to keep using `wg` and `wg-quick` alongside WGMenu, on the same `.conf` files. This works if the Swift port follows `wg-quick`'s runtime conventions in `/var/run/wireguard` (cleared at boot):
+
+- `<name>.name`: written by `wg-quick up`, removed by `down`. It holds only the interface name (`utun5`), since macOS picks the `utunN` number. Not to be confused with `/etc/wireguard/<name>.conf`, the config, which the port only reads.
+- `utunN.sock`: the UAPI socket, created by `wireguard-go` itself whichever copy runs (bundled or Homebrew).
+
+With both files in place:
+
+- WGMenu sees tunnels brought up by `wg-quick` (it already does: detection is by address on a `utun` interface), and can bring them down. Only tunnels listed in `config.jsonc` are shown.
+- `wg show` lists WGMenu's tunnels, `wg show <name>` resolves the name through `<name>.name`, `wg-quick down <name>` brings a WGMenu tunnel down, and `wg-quick up <name>` refuses one that is already up.
+- Bringing a tunnel down = removing its socket: `wireguard-go` exits and the interface disappears with most of its routes. Each tool must clean up its own endpoint route and DNS when the interface goes away.
+- Before bringing a tunnel up, check `<name>.name` so neither tool brings up the same tunnel twice.
+- Uptime could come from the modification date of `<name>.name` instead of when the app first saw the tunnel.
+- To test carefully: a `down` from the other tool on a tunnel with `DNS` or an endpoint route (check how `wg-quick down` restores DNS).
+
+### Per-tunnel settings in the `.conf` files
+
+Idea: keep each tunnel's WGMenu settings (`label`, `color`, `auto`) in its own `.conf`, so they travel with the tunnel and the name isn't repeated in `config.jsonc`.
+
+- They must be **comments**: `wg-quick` passes unknown `[Interface]` keys to `wg setconf`, which rejects them, so a plain `Label = WRK` would break the tunnel for every tool. For example:
+
+  ```ini
+  [Interface]
+  # WGMenu.Label = WRK
+  # WGMenu.Color = blue
+  # WGMenu.AutoExcept = MyBox, ethernet
+  PrivateKey = ...
+  ```
+
+- Menu order and `groups` span several tunnels, so they stay in `config.jsonc`. Settings would then live in two places: decide which one wins (probably `config.jsonc` overrides the `.conf`, so existing configs keep working).
+- Drawbacks:
+  - Cosmetic settings in files that hold private keys (mode `600`); **Edit Config…** would have to open each `.conf`.
+  - Settings are lost when the `.conf` is replaced (new file downloaded from the VPN provider) or rewritten: `SaveConfig = true` makes `wg-quick down` rewrite the file without its comments.
+  - A root-only `.conf` can't be read, so its settings would be silently ignored (it is already flagged in the menu).
+- Errors (unknown `WGMenu.*` key, bad color…) must be reported in the menu like the `config.jsonc` ones, with the `.conf` path.
